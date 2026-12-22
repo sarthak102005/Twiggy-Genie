@@ -91,8 +91,23 @@ def test_mcp_lists_8_tools_with_schemas_and_destructive_hints(mcp_client: TestCl
 
     by_name = {t["name"]: t for t in tools}
     for name, tool in by_name.items():
+        assert "inputSchema" in tool and tool["inputSchema"], f"{name} missing inputSchema"
+        assert "outputSchema" in tool and tool["outputSchema"], f"{name} missing outputSchema"
+        assert tool["outputSchema"].get("type") == "object"
         props = tool["inputSchema"].get("properties", {})
         assert "user_id" not in props, f"Tool {name} must not accept user_id"
+
+    # Strict Literal["add", "set"] on add_to_cart.mode
+    add_props = by_name["add_to_cart"]["inputSchema"]["properties"]
+    assert add_props["mode"].get("enum") == ["add", "set"]
+    assert add_props["quantity"].get("minimum") == 0
+    assert add_props["quantity"].get("maximum") == 20
+
+    # Closed Allergen enum referenced in search_restaurants, get_menu, add_to_cart
+    for tname in ("search_restaurants", "get_menu", "add_to_cart"):
+        schema_str = json.dumps(by_name[tname]["inputSchema"])
+        for allergen in ("dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"):
+            assert allergen in schema_str, f"{tname} missing Allergen enum value {allergen}"
 
     assert by_name["place_order"]["annotations"]["destructiveHint"] is True
     assert by_name["cancel_order"]["annotations"]["destructiveHint"] is True

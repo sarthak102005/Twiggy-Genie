@@ -163,9 +163,11 @@ async def chat_stream(
 
     async def run_agent() -> None:
         hallucinated_entities = 0
+        models_used: list[str] = []
         try:
             final_state = await compiled.ainvoke(initial_state)
             hallucinated_entities = int(final_state.get("hallucinated_entities", 0))
+            models_used = list(final_state.get("models_used") or [])
             with get_session_factory()() as persist_db:
                 persist_db.add(
                     ChatMessage(
@@ -205,6 +207,7 @@ async def chat_stream(
                     {
                         "session_id": sess.id,
                         "hallucinated_entities": hallucinated_entities,
+                        "models_used": models_used,
                     },
                 )
             )

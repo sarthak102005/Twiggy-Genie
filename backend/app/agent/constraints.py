@@ -151,8 +151,8 @@ def needs_clarification(text: str, *, cart_is_empty: bool) -> str | None:
     return None
 
 
-def trim_tool_result(payload: Any, max_chars: int = 1800) -> str:
-    """Serialize and trim a tool result so each LLM call stays under ~4,000 tokens."""
+def trim_tool_result(payload: Any, max_chars: int = 900) -> str:
+    """Serialize and trim a tool result so each LLM call stays well under token limits."""
     text = json.dumps(payload, ensure_ascii=False)
     if len(text) <= max_chars:
         return text
@@ -161,16 +161,16 @@ def trim_tool_result(payload: Any, max_chars: int = 1800) -> str:
 
 def format_history_plain_text(
     messages: list[dict[str, str]],
-    max_messages: int = 6,
+    max_messages: int = 4,
 ) -> list[dict[str, str]]:
-    """Keep the last N messages as plain text (portable across LLM providers)."""
+    """Keep the last N messages compacted as plain text (portable across providers)."""
     recent = messages[-max_messages:]
     out: list[dict[str, str]] = []
     for m in recent:
         role = m.get("role", "user")
         if role not in {"user", "assistant"}:
             role = "user"
-        content = str(m.get("content", ""))[:800]
+        content = str(m.get("content", ""))[:300]
         if content:
             out.append({"role": role, "content": content})
     return out

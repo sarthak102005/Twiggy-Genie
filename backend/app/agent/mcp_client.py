@@ -10,6 +10,17 @@ import httpx
 
 FORBIDDEN_LLM_TOOLS: frozenset[str] = frozenset({"place_order"})
 
+# Shortened tool descriptions sent to LLMs to cut prompt tokens per call.
+_COMPACT_DESCRIPTIONS: dict[str, str] = {
+    "search_restaurants": "Search safe restaurants in user's city (returns max 3 dishes each).",
+    "get_menu": "Get safe menu for restaurant_id.",
+    "add_to_cart": "Add/set/remove dish in cart (exact dish_id only; set 0 removes).",
+    "view_cart": "View current cart, total, ETA.",
+    "preview_order": "Validate cart and get 5-min confirmation preview.",
+    "track_order": "Track order status and ETA.",
+    "cancel_order": "Cancel order in PLACED or ACCEPTED status.",
+}
+
 
 def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
     ct = resp.headers.get("content-type", "")
@@ -71,7 +82,9 @@ class MCPHttpClient:
                     "type": "function",
                     "function": {
                         "name": name,
-                        "description": t.get("description", ""),
+                        "description": _COMPACT_DESCRIPTIONS.get(
+                            name, t.get("description", "")[:120]
+                        ),
                         "parameters": t.get("inputSchema", {"type": "object", "properties": {}}),
                     },
                 }

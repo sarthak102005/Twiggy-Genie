@@ -273,3 +273,38 @@ def test_llm_router_builds_openai_client_without_type_error() -> None:
     slot = ModelSlot(provider="gemini", model="gemini-3.5-flash-lite")
     client = router._build_client(slot, "dummy-key")
     assert client is not None
+
+
+def test_http_400_does_not_open_circuit_breaker(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "llm400.db"
+    os.environ["DATABASE_URL"] = f"sqlite:///{db_path.as_posix()}"
+    os.environ["GEMINI_API_KEY"] = "fake-gemini-key"
+    os.environ["GROQ_API_KEY"] = "fake-groq-key"
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+    Base.metadata.create_all(bind=get_engine())
+
+    router = LLMRouter(
+        chain=[
+            ModelSlot(provider="gemini", model="gemini-3.5-flash-lite"),
+            ModelSlot(provider="groq", model="openai/gpt-oss-120b"),
+        ]
+    )
+
+    async def fake_400(slot: ModelSlot, api_key: str, messages: Any, tools: Any):
+        if slot.provider == "gemini":
+            req = httpx.Request("POST", "https://example.com/v1/chat/completions")
+            resp = httpx.Response(400, text='{"error":"bad role sequence"}', request=req)
+            raise APIStatusError("bad request", response=resp, body=None)
+        return "Groq OK", [], 10, 5
+
+    monkeypatch.setattr(router, "_call_slot", fake_400)
+    res = asyncio.run(router.complete(messages=[{"role": "user", "content": "hi"}], tools=[]))
+    assert res is not None
+    assert res.provider == "groq"
+    # 400 MUST NOT open the circuit breaker!
+    assert router.breaker.is_open("gemini:gemini-3.5-flash-lite") is False
+
+    get_engine().dispose()
+    get_engine.cache_clear()
+    get_settings.cache_clear()

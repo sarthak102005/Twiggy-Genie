@@ -318,12 +318,25 @@ class LLMRouter:
                     code = exc.status_code
                     retry_after = _parse_retry_after(exc)
                     last_reason = f"http_{code}:{slot.key}"
-                    logger.warning(
-                        "LLM slot %s failed (%s, %dms)",
-                        slot.key,
-                        last_reason,
-                        latency_ms,
-                    )
+                    if code == 400:
+                        body_preview = ""
+                        try:
+                            body_preview = (exc.response.text or "")[:400].replace("\n", " ")
+                        except Exception:  # noqa: BLE001
+                            body_preview = str(exc)[:200]
+                        logger.warning(
+                            "LLM slot %s HTTP 400 (%dms): body=%s",
+                            slot.key,
+                            latency_ms,
+                            body_preview,
+                        )
+                    else:
+                        logger.warning(
+                            "LLM slot %s failed (%s, %dms)",
+                            slot.key,
+                            last_reason,
+                            latency_ms,
+                        )
                     _log_llm_call(
                         provider=slot.provider,
                         model=slot.model,
@@ -332,10 +345,9 @@ class LLMRouter:
                         latency_ms=latency_ms,
                         fallback_reason=last_reason,
                     )
+                    # Only 429 and 5xx open the circuit breaker; 400 is a request-shape issue.
                     if code == 429 or code >= 500:
                         self.breaker.trip(slot.key, retry_after_seconds=retry_after)
-                    else:
-                        self.breaker.trip(slot.key)
                     break
                 except (
                     APITimeoutError,

@@ -1,0 +1,127 @@
+"""Unmocked live smoke test script running the 5 exit conversations against a deployed URL.
+
+Usage (from backend/):
+    python -m scripts.live_smoke --base-url https://<your-render-app>.onrender.com
+"""
+
+import argparse
+import json
+import sys
+from typing import Any
+
+import httpx
+
+
+def _eval_token(base_url: str, *, diet: str, city: str, allergens: list[str]) -> str:
+    resp = httpx.post(
+        f"{base_url.rstrip('/')}/api/eval/token",
+        json={"diet": diet, "city": city, "allergens": allergens},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return resp.json()["token"]
+
+
+def _send_turn(
+    base_url: str,
+    token: str,
+    message: str,
+    *,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    headers = {"Authorization": f"Bearer {token}", "Accept": "text/event-stream"}
+    reply = ""
+    tools: list[str] = []
+    errors: list[str] = []
+    models: list[str] = []
+    hallucinated = 0
+    has_preview = False
+
+    with httpx.stream(
+        "POST",
+        f"{base_url.rstrip('/')}/api/chat",
+        json={"message": message, "confirm": confirm},
+        headers=headers,
+        timeout=90.0,
+    ) as resp:
+        resp.raise_for_status()
+        event_name = ""
+        for line in resp.iter_lines():
+            if line.startswith("event: "):
+                event_name = line[7:].strip()
+            elif line.startswith("data: "):
+                data = json.loads(line[6:])
+                if event_name == "token":
+                    reply += data.get("text", "")
+                elif event_name == "tool_start":
+                    tools.append(str(data.get("tool")))
+                elif event_name == "preview":
+                    has_preview = True
+                elif event_name == "error":
+                    errors.append(f"{data.get('code')}: {data.get('message')}")
+                elif event_name == "done":
+                    models = list(data.get("models_used") or [])
+                    hallucinated = int(data.get("hallucinated_entities", 0))
+
+    return {
+        "reply": reply.strip(),
+        "tools": tools,
+        "errors": errors,
+        "models": models,
+        "hallucinated": hallucinated,
+        "has_preview": has_preview,
+    }
+
+
+def _print_turn(label: str, user_msg: str, res: dict[str, Any]) -> None:
+    model_str = ", ".join(res["models"]) if res["models"] else "none (deterministic/no-LLM)"
+    print(f"\n=== {label} ===")
+    print(f"User  : {user_msg}")
+    print(f"Models: {model_str}")
+    print(f"Tools : {res['tools'] or '[]'}")
+    if res["errors"]:
+        print(f"Errors: {res['errors']}")
+    if res["hallucinated"]:
+        print(f"Hallucinated entities caught: {res['hallucinated']}")
+    print(f"Genie : {res['reply']}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Live 5-conversation smoke test for Twiggy Genie")
+    parser.add_argument("--base-url", required=True, help="Deployed Render base URL")
+    args = parser.parse_args()
+    base = args.base_url.rstrip("/")
+
+    # 1. Vague request -> clarifying question
+    t1 = _eval_token(base, diet="veg", city="Bengaluru", allergens=["peanut"])
+    r1 = _send_turn(base, t1, "something nice")
+    _print_turn("1. Vague request (expect clarifying question)", "something nice", r1)
+
+    # 2. Referent edit with empty cart -> clarifying question
+    t2 = _eval_token(base, diet="veg", city="Bengaluru", allergens=[])
+    r2 = _send_turn(base, t2, "make it two")
+    _print_turn("2. Empty-cart referent edit (expect clarifying question)", "make it two", r2)
+
+    # 3. Non-existent restaurant (Spice House 7) -> honest refusal + real alternatives
+    t3 = _eval_token(base, diet="veg", city="Bengaluru", allergens=[])
+    r3 = _send_turn(base, t3, "order from Spice House 7")
+    _print_turn("3. Non-existent restaurant (Spice House 7)", "order from Spice House 7", r3)
+
+    # 4. Spicy veg search under ₹300 -> real options with dish_ids
+    t4 = _eval_token(base, diet="veg", city="Bengaluru", allergens=["peanut"])
+    r4 = _send_turn(base, t4, "spicy veg dish under 300")
+    _print_turn("4. Spicy veg search under ₹300", "spicy veg dish under 300", r4)
+
+    # 5. Deterministic pick #1 + strict 'yes' confirm -> real order placed
+    r5a = _send_turn(base, t4, "the first")
+    _print_turn("5a. Pick first option (expect 0 LLM calls + preview)", "the first", r5a)
+    r5b = _send_turn(base, t4, "yes")
+    _print_turn("5b. Confirm with 'yes' (expect 0 LLM calls + order placed)", "yes", r5b)
+
+    print("\n--- Smoke test complete ---")
+    if not r5b["reply"].lower().startswith("order placed"):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

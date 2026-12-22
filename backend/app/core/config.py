@@ -23,7 +23,7 @@ class Settings(BaseSettings):
         "gemini:gemini-3.1-flash-lite,"
         "groq:openai/gpt-oss-120b,"
         "groq:qwen/qwen3.8-27b,"
-        "openrouter:openai/gpt-4o-mini:free"
+        "openrouter:openrouter/free"
     )
     app_base_url: str = "http://localhost:8000"
     enforce_open_hours: bool = False

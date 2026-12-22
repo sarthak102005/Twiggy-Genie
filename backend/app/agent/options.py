@@ -1,6 +1,7 @@
 """Deterministic option tracking and pick resolution (no invented dish_ids allowed)."""
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 _ORDINAL_MAP: dict[str, int] = {
@@ -66,6 +67,7 @@ def extract_options_from_tool_result(
                         "restaurant_id": str(r_id or d.get("restaurant_id", "")),
                         "restaurant_name": str(r_name),
                         "price": int(d.get("price", 0)),
+                        "spice_level": d.get("spice_level"),
                         "eta_minutes": d.get("eta_minutes") or r.get("eta_minutes"),
                     }
                 )
@@ -86,6 +88,7 @@ def extract_options_from_tool_result(
                     "restaurant_id": str(r_id),
                     "restaurant_name": str(r_name),
                     "price": int(d.get("price", 0)),
+                    "spice_level": d.get("spice_level"),
                     "eta_minutes": d.get("eta_minutes") or rest.get("eta_minutes"),
                 }
             )
@@ -123,11 +126,28 @@ def allowed_dish_ids_from_state(
     return ids
 
 
+@dataclass
+class AmbiguousPick:
+    """Returned when a dish name matches multiple options (never pick silently)."""
+
+    matches: list[dict[str, Any]]
+
+    def format_question(self) -> str:
+        lines = ["I found more than one matching dish — which one would you like?"]
+        for i, opt in enumerate(self.matches, start=1):
+            spice = opt.get("spice_level")
+            spice_part = f", spice {spice}/5" if spice is not None else ""
+            lines.append(
+                f"  {i}. {opt['name']} ({opt['restaurant_name']}) — ₹{opt['price']}{spice_part}"
+            )
+        return "\n".join(lines)
+
+
 def resolve_option_pick(
     text: str,
     last_options: list[dict[str, Any]] | None,
-) -> tuple[dict[str, Any], int] | None:
-    """Resolve user pick by ordinal ('first', '2nd', '1') or exact/substring dish name."""
+) -> tuple[dict[str, Any], int] | AmbiguousPick | None:
+    """Resolve pick by ordinal, dish_id, or name. Returns AmbiguousPick if >1 match."""
     if not last_options:
         return None
     stripped = text.strip()
@@ -155,10 +175,12 @@ def resolve_option_pick(
         if opt["dish_id"].lower() in lower:
             return opt, qty
 
-    # 3. Dish name match (only when unambiguous or exact)
+    # 3. Dish name match: ask if >1 match, never choose silently
     exact_matches = [opt for opt in last_options if opt["name"].lower() in lower]
     if len(exact_matches) == 1:
         return exact_matches[0], qty
+    if len(exact_matches) > 1:
+        return AmbiguousPick(matches=exact_matches)
     return None
 
 

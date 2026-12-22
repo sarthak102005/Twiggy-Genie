@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from app.agent.graph import build_genie_graph
-from app.agent.options import resolve_option_pick
+from app.agent.options import AmbiguousPick, resolve_option_pick
 from app.llm.router import LLMResponse, ToolCallSpec
 
 SAMPLE_OPTIONS = [
@@ -45,9 +45,36 @@ SAMPLE_OPTIONS = [
 def test_resolve_option_pick_ordinal_name_and_id(text: str, expected_id: str) -> None:
     picked = resolve_option_pick(text, SAMPLE_OPTIONS)
     assert picked is not None
+    assert not isinstance(picked, AmbiguousPick)
     opt, qty = picked
     assert opt["dish_id"] == expected_id
     assert qty == 1
+
+
+def test_ambiguous_dish_name_asks_with_price_and_spice() -> None:
+    dupes = [
+        {
+            "dish_id": "D0101",
+            "name": "Paneer Butter Masala",
+            "restaurant_id": "R001",
+            "restaurant_name": "Spice Hub 1",
+            "price": 240,
+            "spice_level": 2,
+        },
+        {
+            "dish_id": "D0202",
+            "name": "Paneer Butter Masala",
+            "restaurant_id": "R002",
+            "restaurant_name": "Royal Darbar 2",
+            "price": 310,
+            "spice_level": 4,
+        },
+    ]
+    picked = resolve_option_pick("add Paneer Butter Masala", dupes)
+    assert isinstance(picked, AmbiguousPick)
+    q = picked.format_question()
+    assert "₹240" in q and "spice 2/5" in q
+    assert "₹310" in q and "spice 4/5" in q
 
 
 def test_invented_dish_id_never_reaches_mcp_add_to_cart() -> None:

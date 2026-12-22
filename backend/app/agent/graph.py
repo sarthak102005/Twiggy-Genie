@@ -34,6 +34,7 @@ from app.agent.grounding import (
 )
 from app.agent.mcp_client import FORBIDDEN_LLM_TOOLS, MCPHttpClient
 from app.agent.options import (
+    AmbiguousPick,
     allowed_dish_ids_from_state,
     extract_options_from_tool_result,
     format_options_for_prompt,
@@ -58,6 +59,7 @@ Rules:
 - If not found, say so and offer tool alternatives only.
 - On preview_order, show items, total, ETA, and ask user to confirm.
 - Above ₹2,000, ask user to confirm the amount first.
+- Only mention allergens the user asked about or that block an item.
 - Understand English and Hinglish. Handle self-corrections naturally. Be brief."""
 
 
@@ -148,6 +150,18 @@ def build_genie_graph(
         # Deterministic option pick resolution (ordinal, dish_id, or exact name) — 0 LLM calls!
         last_options = list(state.get("last_options") or [])
         picked = resolve_option_pick(text, last_options)
+        if isinstance(picked, AmbiguousPick):
+            return {
+                "pending_preview": pending,
+                "session_allergens": merged_allergens,
+                "budget_cap": merged_budget,
+                "min_spice": min_spice,
+                "max_spice": max_spice,
+                "last_options": last_options,
+                "hallucinated_entities": 0,
+                "final_reply": picked.format_question(),
+                "route": "clarify",
+            }
         if picked is not None:
             opt, qty = picked
             return {

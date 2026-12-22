@@ -7,6 +7,7 @@ Usage (from backend/):
 import argparse
 import json
 import sys
+import time
 from typing import Any
 
 import httpx
@@ -36,6 +37,7 @@ def _send_turn(
     models: list[str] = []
     hallucinated = 0
     has_preview = False
+    start = time.perf_counter()
 
     with httpx.stream(
         "POST",
@@ -63,6 +65,7 @@ def _send_turn(
                     models = list(data.get("models_used") or [])
                     hallucinated = int(data.get("hallucinated_entities", 0))
 
+    latency_ms = int((time.perf_counter() - start) * 1000)
     return {
         "reply": reply.strip(),
         "tools": tools,
@@ -70,20 +73,22 @@ def _send_turn(
         "models": models,
         "hallucinated": hallucinated,
         "has_preview": has_preview,
+        "latency_ms": latency_ms,
     }
 
 
 def _print_turn(label: str, user_msg: str, res: dict[str, Any]) -> None:
     model_str = ", ".join(res["models"]) if res["models"] else "none (deterministic/no-LLM)"
     print(f"\n=== {label} ===")
-    print(f"User  : {user_msg}")
-    print(f"Models: {model_str}")
-    print(f"Tools : {res['tools'] or '[]'}")
+    print(f"User   : {user_msg}")
+    print(f"Latency: {res['latency_ms']} ms")
+    print(f"Models : {model_str}")
+    print(f"Tools  : {res['tools'] or '[]'}")
     if res["errors"]:
-        print(f"Errors: {res['errors']}")
+        print(f"Errors : {res['errors']}")
     if res["hallucinated"]:
         print(f"Hallucinated entities caught: {res['hallucinated']}")
-    print(f"Genie : {res['reply']}")
+    print(f"Genie  : {res['reply']}")
 
 
 def main() -> None:

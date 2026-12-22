@@ -366,6 +366,7 @@ def place_order(
         db.delete(item)
 
     cart.restaurant_id = None
+    cart.budget_cap = None
     cart.version += 1
     db.commit()
 

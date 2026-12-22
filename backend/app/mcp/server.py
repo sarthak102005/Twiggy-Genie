@@ -109,6 +109,7 @@ def tool_search_restaurants(
     min_rating: Annotated[float | None, Field(ge=0.0, le=5.0)] = None,
     max_eta_min: Annotated[int | None, Field(ge=1, le=180)] = None,
     min_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
+    max_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     exclude_allergens: list[Allergen] | None = None,
     limit: Annotated[int, Field(ge=1, le=25)] = 10,
 ) -> SearchRestaurantsOutput:
@@ -126,6 +127,7 @@ def tool_search_restaurants(
                 min_rating=min_rating,
                 max_eta_min=max_eta_min,
                 min_spice=min_spice,
+                max_spice=max_spice,
                 exclude_allergens=_allergen_strings(exclude_allergens),
                 limit=limit,
             )

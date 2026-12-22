@@ -62,6 +62,7 @@ def search_restaurants(
     min_rating: float | None = None,
     max_eta_min: int | None = None,
     min_spice: int | None = None,
+    max_spice: int | None = None,
     exclude_allergens: list[str] | None = None,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
@@ -113,6 +114,8 @@ def search_restaurants(
             if max_price is not None and d.price > max_price:
                 continue
             if min_spice is not None and d.spice_level < min_spice:
+                continue
+            if max_spice is not None and d.spice_level > max_spice:
                 continue
             if q_lower and not (rest_name_match or cuisine_match or q_lower in d.name.lower()):
                 continue

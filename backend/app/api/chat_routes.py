@@ -154,8 +154,10 @@ async def chat_stream(
     }
 
     async def run_agent() -> None:
+        hallucinated_entities = 0
         try:
             final_state = await compiled.ainvoke(initial_state)
+            hallucinated_entities = int(final_state.get("hallucinated_entities", 0))
             with get_session_factory()() as persist_db:
                 persist_db.add(
                     ChatMessage(
@@ -169,6 +171,7 @@ async def chat_stream(
                             "pending_preview": final_state.get("pending_preview"),
                             "session_allergens": final_state.get("session_allergens") or [],
                             "budget_cap": final_state.get("budget_cap"),
+                            "hallucinated_entities": hallucinated_entities,
                         },
                     )
                 )
@@ -187,7 +190,15 @@ async def chat_stream(
                 )
             )
         finally:
-            await queue.put(("done", {"session_id": sess.id}))
+            await queue.put(
+                (
+                    "done",
+                    {
+                        "session_id": sess.id,
+                        "hallucinated_entities": hallucinated_entities,
+                    },
+                )
+            )
             await queue.put(None)
 
     async def event_stream() -> AsyncGenerator[str, None]:

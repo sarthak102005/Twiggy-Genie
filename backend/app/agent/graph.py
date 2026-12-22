@@ -20,11 +20,17 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agent.constraints import (
     extract_session_constraints,
+    extract_spice_constraints,
     format_history_plain_text,
     is_strict_affirmative,
     merge_budget_caps,
     needs_clarification,
     trim_tool_result,
+)
+from app.agent.grounding import (
+    build_grounded_template_reply,
+    collect_allowed_facts,
+    validate_reply_grounding,
 )
 from app.agent.mcp_client import FORBIDDEN_LLM_TOOLS, MCPHttpClient
 from app.llm.router import LLMRouter, ToolCallSpec, get_llm_router
@@ -68,6 +74,12 @@ class AgentState(TypedDict, total=False):
     # Session tighten-only constraints
     session_allergens: list[str]
     budget_cap: int | None
+    min_spice: int | None
+    max_spice: int | None
+    # Grounding tracking (for eval metrics)
+    hallucinated_entities: int
+    regen_attempted: bool
+    auto_alt_fetched: bool
     # Cart & pending preview
     cart: dict[str, Any]
     pending_preview: dict[str, Any] | None
@@ -124,6 +136,7 @@ def build_genie_graph(
 
         # Tighten-only constraint extraction from user text
         new_allergens, new_budget = extract_session_constraints(text)
+        min_spice, max_spice = extract_spice_constraints(text)
         merged_allergens = sorted(
             set(state.get("session_allergens") or []) | set(new_allergens)
         )
@@ -138,6 +151,9 @@ def build_genie_graph(
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
                 "budget_cap": merged_budget,
+                "min_spice": min_spice,
+                "max_spice": max_spice,
+                "hallucinated_entities": 0,
                 "final_reply": clarify_q,
                 "route": "clarify",
             }
@@ -149,6 +165,7 @@ def build_genie_graph(
             f"Profile allergens (immutable): {state.get('profile_allergens', [])}\n"
             f"Session extra allergens (tighten-only): {merged_allergens}\n"
             f"Session hard budget cap: {merged_budget}\n"
+            f"Spice filter: min_spice={min_spice}, max_spice={max_spice}\n"
             f"Profile default budget (soft warning only): {state.get('default_budget')}\n"
             f"{_cart_summary(cart)}"
         )
@@ -161,6 +178,11 @@ def build_genie_graph(
             "pending_preview": pending,
             "session_allergens": merged_allergens,
             "budget_cap": merged_budget,
+            "min_spice": min_spice,
+            "max_spice": max_spice,
+            "hallucinated_entities": 0,
+            "regen_attempted": False,
+            "auto_alt_fetched": False,
             "messages": msgs,
             "pending_tool_calls": [],
             "model_calls": 0,
@@ -278,12 +300,51 @@ def build_genie_graph(
             }
 
         reply = resp.content.strip() or "How else can I help with your order?"
+        facts = collect_allowed_facts(
+            tool_trace=state.get("tool_trace") or [],
+            cart=state.get("cart"),
+            pending_preview=state.get("pending_preview"),
+            budget_cap=state.get("budget_cap"),
+            default_budget=state.get("default_budget"),
+        )
+        check = validate_reply_grounding(reply, facts, user_text=state.get("user_text", ""))
+        hallucinated = int(state.get("hallucinated_entities", 0))
+        if not check.ok:
+            hallucinated += check.hallucinated_count
+            logger.warning("Grounded reply check failed: %s", check.violations)
+            if not state.get("regen_attempted", False) and model_calls < MAX_MODEL_CALLS:
+                # Discard hallucinated reply and regenerate once with strict grounding note
+                msgs.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "Your previous draft mentioned ungrounded items not returned by any "
+                            f"tool ({', '.join(check.violations)}). Discard it. Reply again "
+                            "using ONLY exact restaurant names, dish names, prices, and ETAs "
+                            "present in the tool results above. If nothing matched, say so "
+                            "honestly and offer only tool-returned alternatives."
+                        ),
+                    }
+                )
+                return {
+                    "messages": msgs,
+                    "model_calls": model_calls,
+                    "preferred_provider": resp.provider,
+                    "pending_tool_calls": [],
+                    "hallucinated_entities": hallucinated,
+                    "regen_attempted": True,
+                    "route": "retry_llm",
+                }
+            # Still ungrounded after retry -> deterministic template built from tool results
+            reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
+
         await _emit("token", {"text": reply})
         return {
             "messages": msgs,
             "model_calls": model_calls,
             "preferred_provider": resp.provider,
             "pending_tool_calls": [],
+            "hallucinated_entities": hallucinated,
             "final_reply": reply,
             "route": "done",
         }
@@ -334,11 +395,16 @@ def build_genie_graph(
                 )
                 continue
 
-            # Always pass tighten-only session constraints into eligible tools
+            # Always pass tighten-only session constraints & deterministic spice filters
             args = dict(tc.arguments)
             if tc.name in {"search_restaurants", "get_menu", "add_to_cart"} and session_allergens:
                 existing_all = args.get("exclude_allergens") or []
                 args["exclude_allergens"] = sorted(set(existing_all) | set(session_allergens))
+            if tc.name == "search_restaurants":
+                if state.get("min_spice") is not None and args.get("min_spice") is None:
+                    args["min_spice"] = state["min_spice"]
+                if state.get("max_spice") is not None and args.get("max_spice") is None:
+                    args["max_spice"] = state["max_spice"]
             if tc.name == "add_to_cart" and budget_cap is not None:
                 args["budget_cap"] = merge_budget_caps(args.get("budget_cap"), budget_cap)
 
@@ -368,6 +434,51 @@ def build_genie_graph(
                 }
             )
 
+            # When a search returns empty or a restaurant is NOT_FOUND, fetch up to 3 real
+            # safe alternatives immediately so the model/template only present grounded options.
+            not_found = (is_err and payload.get("code") == "NOT_FOUND") or (
+                tc.name == "search_restaurants"
+                and not is_err
+                and not (payload.get("restaurants") or [])
+            )
+            if (
+                not_found
+                and not state.get("auto_alt_fetched", False)
+                and tool_calls_used < MAX_TOOL_CALLS
+            ):
+                alt_args: dict[str, Any] = {"limit": 3}
+                if session_allergens:
+                    alt_args["exclude_allergens"] = session_allergens
+                if budget_cap is not None:
+                    alt_args["max_price"] = budget_cap
+                tool_calls_used += 1
+                await _emit("tool_start", {"tool": "search_restaurants", "arguments": alt_args})
+                a_err, a_payload = await mcp_client.call_tool("search_restaurants", alt_args)
+                await _emit(
+                    "tool_result",
+                    {"tool": "search_restaurants", "is_error": a_err, "result": a_payload},
+                )
+                trace.append(
+                    {
+                        "tool": "search_restaurants",
+                        "arguments": alt_args,
+                        "is_error": a_err,
+                        "result": a_payload,
+                    }
+                )
+                if not a_err:
+                    msgs.append(
+                        {
+                            "role": "system",
+                            "content": (
+                                "The requested item/restaurant was not found. Use ONLY these real "
+                                "safe alternatives from search_restaurants (never invent names): "
+                                + trim_tool_result(a_payload)
+                            ),
+                        }
+                    )
+                state = {**state, "auto_alt_fetched": True}
+
         return {
             "messages": msgs,
             "tool_trace": trace,
@@ -375,6 +486,7 @@ def build_genie_graph(
             "cart": cart,
             "pending_preview": pending_preview,
             "pending_tool_calls": [],
+            "auto_alt_fetched": bool(state.get("auto_alt_fetched", False)),
             "route": "agent_llm",
         }
 
@@ -388,8 +500,15 @@ def build_genie_graph(
             return "clarify"
         return "agent_llm"
 
-    def _route_after_llm(state: AgentState) -> Literal["execute_tools", "__end__"]:
-        return "execute_tools" if state.get("route") == "execute_tools" else "__end__"
+    def _route_after_llm(
+        state: AgentState,
+    ) -> Literal["execute_tools", "agent_llm", "__end__"]:
+        r = state.get("route")
+        if r == "execute_tools":
+            return "execute_tools"
+        if r == "retry_llm":
+            return "agent_llm"
+        return "__end__"
 
     def _route_after_tools(state: AgentState) -> Literal["agent_llm", "__end__"]:
         return "agent_llm" if state.get("route") == "agent_llm" else "__end__"

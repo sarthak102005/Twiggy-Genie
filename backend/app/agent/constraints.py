@@ -120,6 +120,25 @@ def merge_budget_caps(existing: int | None, new_cap: int | None) -> int | None:
     return min(existing, new_cap)
 
 
+_MILD_RE = re.compile(
+    r"\b(?:mild|not\s+spicy|less\s+spicy|no\s+spice|low\s+spice|kam\s+tikha|kam\s+teekha)\b",
+    re.IGNORECASE,
+)
+_SPICY_RE = re.compile(
+    r"\b(?:spicy|hot|fiery|tikha|teekha|mirchi|extra\s+spicy|very\s+spicy|chatpata)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_spice_constraints(text: str) -> tuple[int | None, int | None]:
+    """Map spice words deterministically: 'mild' -> max_spice=1, 'spicy' -> min_spice=3."""
+    if _MILD_RE.search(text):
+        return None, 1
+    if _SPICY_RE.search(text):
+        return 3, None
+    return None, None
+
+
 def needs_clarification(text: str, *, cart_is_empty: bool) -> str | None:
     """Return a single clarifying question if there is no food signal or no referent."""
     if _NON_FOOD_ONLY_RE.match(text):

@@ -1,0 +1,265 @@
+"""Deterministic grounding validator for Genie replies.
+
+Checks every restaurant name, dish name, rupee price, and ETA mentioned in a model
+reply against the facts actually returned by this turn's tool results, cart, and
+pending preview. Never relies on a prompt alone to stop hallucinated entities.
+"""
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+_PRICE_RE = re.compile(r"(?:₹|rs\.?\s*|inr\s*)(\d{2,5})\b", re.IGNORECASE)
+_ETA_RE = re.compile(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes)\b", re.IGNORECASE)
+_BOLD_RE = re.compile(r"\*\*([^*]{2,60})\*\*")
+
+# Common non-entity labels that may appear in bold or title case in replies.
+_ALLOWED_GENERIC_LABELS: frozenset[str] = frozenset(
+    {
+        "total",
+        "eta",
+        "status",
+        "cart",
+        "order",
+        "order id",
+        "price",
+        "rating",
+        "note",
+        "tip",
+        "warning",
+        "warnings",
+        "safe alternatives",
+        "alternatives",
+        "summary",
+        "delivery",
+        "confirm",
+        "yes",
+        "no",
+        "vegetarian",
+        "veg",
+        "nonveg",
+        "jain",
+        "eggetarian",
+    }
+)
+
+# Keywords that indicate a phrase is naming a restaurant/cafe/kitchen entity.
+_RESTAURANT_HINT_RE = re.compile(
+    r"\b(?:palace|cafe|café|kitchen|house|hub|junction|bistro|corner|garden|dhaba|"
+    r"restaurant|express|plaza|royal|delight|spice|tandoor|darbar|bhavan|mahal)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class AllowedFacts:
+    restaurants: set[str] = field(default_factory=set)
+    dishes: set[str] = field(default_factory=set)
+    prices: set[int] = field(default_factory=set)
+    etas: set[int] = field(default_factory=set)
+    has_any_results: bool = False
+    raw_restaurants: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class GroundingResult:
+    ok: bool
+    violations: list[str] = field(default_factory=list)
+
+    @property
+    def hallucinated_count(self) -> int:
+        return len(self.violations)
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
+def collect_allowed_facts(
+    *,
+    tool_trace: list[dict[str, Any]],
+    cart: dict[str, Any] | None = None,
+    pending_preview: dict[str, Any] | None = None,
+    budget_cap: int | None = None,
+    default_budget: int | None = None,
+) -> AllowedFacts:
+    """Gather every grounded restaurant name, dish name, price, and ETA in this turn."""
+    facts = AllowedFacts()
+    if budget_cap is not None:
+        facts.prices.add(int(budget_cap))
+    if default_budget is not None:
+        facts.prices.add(int(default_budget))
+
+    def _add_dish(d: dict[str, Any]) -> None:
+        name = d.get("name")
+        if name:
+            facts.dishes.add(_norm(str(name)))
+        for pk in ("price", "unit_price", "line_total"):
+            if d.get(pk) is not None:
+                facts.prices.add(int(d[pk]))
+        if d.get("eta_minutes") is not None:
+            facts.etas.add(int(d["eta_minutes"]))
+
+    def _add_cart(c: dict[str, Any]) -> None:
+        if c.get("restaurant_name"):
+            facts.restaurants.add(_norm(str(c["restaurant_name"])))
+        if c.get("total") is not None:
+            facts.prices.add(int(c["total"]))
+        if c.get("eta_minutes") is not None:
+            facts.etas.add(int(c["eta_minutes"]))
+        for it in c.get("items") or []:
+            _add_dish(it)
+
+    if cart:
+        _add_cart(cart)
+    if pending_preview:
+        snap = pending_preview.get("snapshot") or {}
+        if snap.get("restaurant_name"):
+            facts.restaurants.add(_norm(str(snap["restaurant_name"])))
+        if pending_preview.get("total") is not None:
+            facts.prices.add(int(pending_preview["total"]))
+        if pending_preview.get("eta_minutes") is not None:
+            facts.etas.add(int(pending_preview["eta_minutes"]))
+        for it in snap.get("items") or []:
+            _add_dish(it)
+
+    for entry in tool_trace:
+        if entry.get("is_error"):
+            continue
+        tname = entry.get("tool")
+        res = entry.get("result") or {}
+        if tname == "search_restaurants":
+            for r in res.get("restaurants") or []:
+                facts.has_any_results = True
+                facts.raw_restaurants.append(r)
+                if r.get("name"):
+                    facts.restaurants.add(_norm(str(r["name"])))
+                if r.get("eta_minutes") is not None:
+                    facts.etas.add(int(r["eta_minutes"]))
+                for d in r.get("matching_dishes") or []:
+                    _add_dish(d)
+        elif tname == "get_menu":
+            rest = res.get("restaurant") or {}
+            if rest.get("name"):
+                facts.has_any_results = True
+                facts.restaurants.add(_norm(str(rest["name"])))
+            if rest.get("eta_minutes") is not None:
+                facts.etas.add(int(rest["eta_minutes"]))
+            for d in res.get("dishes") or []:
+                _add_dish(d)
+        elif tname in {"add_to_cart", "view_cart"}:
+            _add_cart(res)
+        elif tname == "preview_order":
+            snap = res.get("snapshot") or {}
+            if snap.get("restaurant_name"):
+                facts.restaurants.add(_norm(str(snap["restaurant_name"])))
+            if res.get("total") is not None:
+                facts.prices.add(int(res["total"]))
+            if res.get("eta_minutes") is not None:
+                facts.etas.add(int(res["eta_minutes"]))
+            for it in snap.get("items") or []:
+                _add_dish(it)
+        elif tname in {"place_order", "track_order"}:
+            if res.get("restaurant_name"):
+                facts.restaurants.add(_norm(str(res["restaurant_name"])))
+            if res.get("total") is not None:
+                facts.prices.add(int(res["total"]))
+            if res.get("eta_minutes") is not None:
+                facts.etas.add(int(res["eta_minutes"]))
+            for it in res.get("items") or []:
+                _add_dish(it)
+
+    return facts
+
+
+def _is_known_entity(candidate: str, facts: AllowedFacts) -> bool:
+    c = _norm(candidate)
+    if not c or c in _ALLOWED_GENERIC_LABELS:
+        return True
+    if c in facts.restaurants or c in facts.dishes:
+        return True
+    # Allow partial match when dish/restaurant name contains the phrase or vice versa
+    for known in facts.restaurants | facts.dishes:
+        if c in known or known in c:
+            return True
+    return False
+
+
+def validate_reply_grounding(
+    reply: str,
+    facts: AllowedFacts,
+    user_text: str = "",
+) -> GroundingResult:
+    """Validate that every mentioned entity, price, and ETA comes from tool/state data."""
+    violations: list[str] = []
+    user_norm = _norm(user_text)
+
+    # 1. Check all rupee prices mentioned (allow numbers typed by the user, e.g. "under 300")
+    for m in _PRICE_RE.finditer(reply):
+        price = int(m.group(1))
+        if price == 2000:
+            # High-value policy threshold may legitimately be mentioned
+            continue
+        if price not in facts.prices and str(price) not in user_norm:
+            violations.append(f"ungrounded_price:₹{price}")
+
+    # 2. Check all ETAs mentioned
+    for m in _ETA_RE.finditer(reply):
+        eta = int(m.group(1))
+        if eta not in facts.etas and f"{eta} min" not in user_norm:
+            violations.append(f"ungrounded_eta:{eta}min")
+
+    # 3. Check bolded entity names (markdown **Name**)
+    for m in _BOLD_RE.finditer(reply):
+        cand = m.group(1).strip().rstrip(":,-")
+        if re.match(r"^(?:₹|rs\.?|\d)", cand, re.IGNORECASE):
+            continue
+        if cand.lower() in _ALLOWED_GENERIC_LABELS:
+            continue
+        # If the user literally mentioned this name (e.g. saying "Spice House 7 wasn't found")
+        if _norm(cand) in user_norm:
+            continue
+        if not _is_known_entity(cand, facts):
+            violations.append(f"ungrounded_entity:{cand}")
+
+    # 4. Catch unbolded restaurant-like proper nouns ("The Paneer Palace", "Royal Veg Kitchen")
+    title_phrase_re = re.compile(
+        r"\b(?:The\s+)?[A-Z][A-Za-zÀ-ÿ'&]+(?:\s+[A-Z][A-Za-zÀ-ÿ'&]+){1,4}\b"
+    )
+    for m in title_phrase_re.finditer(reply):
+        phrase = m.group(0).strip()
+        if not _RESTAURANT_HINT_RE.search(phrase):
+            continue
+        if _norm(phrase) in user_norm:
+            continue
+        if not _is_known_entity(phrase, facts):
+            tag = f"ungrounded_restaurant:{phrase}"
+            if tag not in violations and f"ungrounded_entity:{phrase}" not in violations:
+                violations.append(tag)
+
+    return GroundingResult(ok=len(violations) == 0, violations=violations)
+
+
+def build_grounded_template_reply(facts: AllowedFacts, user_text: str = "") -> str:
+    """Build a guaranteed-grounded reply strictly from tool results (no hallucination)."""
+    if not facts.raw_restaurants:
+        return (
+            "I couldn't find an exact match for that in our database. "
+            "Could you try a different dish, cuisine, or budget?"
+        )
+
+    lines = ["Here are real safe options available right now:"]
+    for r in facts.raw_restaurants[:3]:
+        dishes = r.get("matching_dishes") or []
+        if dishes:
+            d = dishes[0]
+            eta = d.get("eta_minutes") or r.get("eta_minutes")
+            eta_part = f", ~{eta} min" if eta is not None else ""
+            lines.append(
+                f"- {r['name']} — {d['name']} (₹{d['price']}{eta_part})"
+            )
+        else:
+            eta_part = f" (~{r['eta_minutes']} min)" if r.get("eta_minutes") is not None else ""
+            lines.append(f"- {r['name']}{eta_part}")
+    lines.append("Which one would you like me to add to your cart?")
+    return "\n".join(lines)

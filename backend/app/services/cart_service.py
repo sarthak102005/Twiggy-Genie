@@ -194,9 +194,11 @@ def add_to_cart(
             remaining = _load_cart_items_with_dishes(db, cart.id)
             if not remaining:
                 cart.restaurant_id = None
+                cart.budget_cap = None
             cart.version += 1
         cart.excluded_allergens = effective_session_allergens
-        cart.budget_cap = effective_budget_cap
+        if cart.restaurant_id is not None:
+            cart.budget_cap = effective_budget_cap
         db.commit()
         return build_cart_response(db, profile, cart)
 

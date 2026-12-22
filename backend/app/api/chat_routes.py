@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -21,6 +22,7 @@ from app.db.session import get_db, get_session_factory
 from app.services import auth_service, cart_service
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+logger = logging.getLogger(__name__)
 
 
 class ChatRequest(BaseModel):
@@ -172,13 +174,15 @@ async def chat_stream(
                 )
                 persist_db.commit()
         except Exception as exc:  # noqa: BLE001
+            # Log full traceback server-side (never includes keys, tokens, or addresses)
+            logger.exception("Agent execution failed: %s", type(exc).__name__)
             await queue.put(
                 (
                     "error",
                     {
                         "code": "AGENT_ERROR",
-                        "message": f"Something went wrong: {type(exc).__name__}",
-                        "hint": "Please try again.",
+                        "message": f"Something went wrong ({type(exc).__name__}).",
+                        "hint": "Please try again or use the filter form.",
                     },
                 )
             )

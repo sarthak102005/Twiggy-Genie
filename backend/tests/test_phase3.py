@@ -250,3 +250,26 @@ def test_llm_router_fallback_on_429_and_logs_to_db(tmp_path: Path, monkeypatch) 
     get_engine().dispose()
     get_engine.cache_clear()
     get_settings.cache_clear()
+
+
+def test_llm_router_empty_chain_and_missing_keys_fall_back_to_no_llm(monkeypatch) -> None:
+    monkeypatch.setenv("LLM_CHAIN", "")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    get_settings.cache_clear()
+
+    router = LLMRouter()
+    assert router.get_chain() == []
+    assert router.get_active_slots() == []
+    router.log_active_chain()  # must not raise
+    res = asyncio.run(router.complete(messages=[{"role": "user", "content": "hi"}], tools=[]))
+    assert res is None
+    get_settings.cache_clear()
+
+
+def test_llm_router_builds_openai_client_without_type_error() -> None:
+    router = LLMRouter()
+    slot = ModelSlot(provider="gemini", model="gemini-3.5-flash-lite")
+    client = router._build_client(slot, "dummy-key")
+    assert client is not None

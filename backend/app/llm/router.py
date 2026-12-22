@@ -170,6 +170,25 @@ class LLMRouter:
             return list(self._explicit_chain)
         return parse_llm_chain(get_settings().llm_chain)
 
+    def get_active_slots(self) -> list[ModelSlot]:
+        """Return configured chain slots that have a non-empty API key set."""
+        return [s for s in self.get_chain() if _get_api_key(s.provider)]
+
+    def log_active_chain(self) -> None:
+        """Log which LLM chain levels are active at startup (names only, never keys)."""
+        chain = self.get_chain()
+        if not chain:
+            logger.warning("LLM_CHAIN is empty; running in no-LLM mode.")
+            return
+        active = [s.key for s in chain if _get_api_key(s.provider)]
+        skipped = [s.key for s in chain if not _get_api_key(s.provider)]
+        if active:
+            logger.info("Active LLM chain (%d): %s", len(active), ", ".join(active))
+        else:
+            logger.warning("No LLM API keys configured; running in no-LLM mode.")
+        if skipped:
+            logger.info("Skipped unconfigured LLM slots: %s", ", ".join(skipped))
+
     def _ordered_slots(self, preferred_provider: str | None) -> list[ModelSlot]:
         chain = self.get_chain()
         if not preferred_provider:
@@ -178,6 +197,15 @@ class LLMRouter:
         other = [s for s in chain if s.provider != preferred_provider]
         return same + other
 
+    def _build_client(self, slot: ModelSlot, api_key: str) -> AsyncOpenAI:
+        """Construct the OpenAI-compatible client (float timeout works with httpx2)."""
+        return AsyncOpenAI(
+            api_key=api_key,
+            base_url=PROVIDER_BASE_URLS[slot.provider],
+            timeout=float(REQUEST_TIMEOUT_SECONDS),
+            max_retries=0,
+        )
+
     async def _call_slot(
         self,
         slot: ModelSlot,
@@ -185,12 +213,7 @@ class LLMRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> tuple[str, list[ToolCallSpec], int, int]:
-        client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=PROVIDER_BASE_URLS[slot.provider],
-            timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS),
-            max_retries=0,
-        )
+        client = self._build_client(slot, api_key)
         raw_resp = await client.chat.completions.with_raw_response.create(
             model=slot.model,
             messages=messages,  # type: ignore[arg-type]
@@ -227,9 +250,13 @@ class LLMRouter:
         preferred_provider: str | None = None,
     ) -> LLMResponse | None:
         """Try each available model in order; return None if falling through to no-LLM mode."""
+        chain = self._ordered_slots(preferred_provider)
+        if not chain:
+            return None
+
         last_reason: str | None = None
 
-        for slot in self._ordered_slots(preferred_provider):
+        for slot in chain:
             api_key = _get_api_key(slot.provider)
             if not api_key:
                 last_reason = f"missing_key:{slot.provider}"
@@ -303,7 +330,12 @@ class LLMRouter:
                     else:
                         self.breaker.trip(slot.key)
                     break
-                except (APITimeoutError, APIConnectionError, httpx.TimeoutException) as exc:
+                except (
+                    APITimeoutError,
+                    APIConnectionError,
+                    httpx.TimeoutException,
+                    TimeoutError,
+                ) as exc:
                     latency_ms = int((time.perf_counter() - start) * 1000)
                     last_reason = f"timeout_or_conn:{slot.key}:{type(exc).__name__}"
                     _log_llm_call(

@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.core.errors import TwiggyError
 from app.core.logging import configure_logging, new_request_id, request_id_var
 from app.db.session import check_db_connection
+from app.llm.router import get_llm_router
 from app.mcp.server import create_mcp_asgi_app, mcp_server
 
 configure_logging()
@@ -26,6 +27,7 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        get_llm_router().log_active_chain()
         async with mcp_server.session_manager.run():
             yield
 

@@ -82,6 +82,7 @@ class AgentState(TypedDict, total=False):
     max_spice: int | None
     # Grounding tracking (for eval metrics)
     hallucinated_entities: int
+    hallucinated_violations: list[str]
     regen_attempted: bool
     auto_alt_fetched: bool
     models_used: list[str]
@@ -209,6 +210,7 @@ def build_genie_graph(
                 "max_spice": max_spice,
                 "last_options": last_options,
                 "hallucinated_entities": 0,
+                "hallucinated_violations": [],
                 "final_reply": clarify_q,
                 "route": "clarify",
             }
@@ -239,6 +241,7 @@ def build_genie_graph(
             "last_options": last_options,
             "candidate_options": list(last_options),
             "hallucinated_entities": 0,
+            "hallucinated_violations": [],
             "regen_attempted": False,
             "auto_alt_fetched": False,
             "model_ms": 0,
@@ -471,8 +474,10 @@ def build_genie_graph(
         )
         check = validate_reply_grounding(reply, facts, user_text=state.get("user_text", ""))
         hallucinated = int(state.get("hallucinated_entities", 0))
+        violations = list(state.get("hallucinated_violations") or [])
         if not check.ok:
             hallucinated += check.hallucinated_count
+            violations.extend(check.violations)
             logger.warning("Grounded reply check failed: %s", check.violations)
             if not state.get("regen_attempted", False) and model_calls < MAX_MODEL_CALLS:
                 # Use role="user" note (NOT a second system message — Gemini/Groq return HTTP 400!)
@@ -496,6 +501,7 @@ def build_genie_graph(
                     "preferred_provider": resp.provider,
                     "pending_tool_calls": [],
                     "hallucinated_entities": hallucinated,
+                    "hallucinated_violations": violations,
                     "regen_attempted": True,
                     "route": "retry_llm",
                 }
@@ -507,6 +513,8 @@ def build_genie_graph(
         candidates = list(state.get("candidate_options") or state.get("last_options") or [])
         displayed = derive_displayed_options(reply, candidates)
         final_last_options = displayed if displayed else list(state.get("last_options") or [])
+        if final_last_options:
+            await _emit("options", {"options": final_last_options})
 
         await _emit("token", {"text": reply})
         return {
@@ -518,6 +526,7 @@ def build_genie_graph(
             "models_used": models_used,
             "pending_tool_calls": [],
             "hallucinated_entities": hallucinated,
+            "hallucinated_violations": violations,
             "last_options": final_last_options,
             "final_reply": reply,
             "route": "done",

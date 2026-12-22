@@ -4,9 +4,11 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.chat_routes import router as chat_router
 from app.api.routes import router as api_router
@@ -95,6 +97,37 @@ def create_app() -> FastAPI:
     app.include_router(api_router)
     app.include_router(chat_router)
     app.mount("/mcp", mcp_app)
+
+    # Single-origin static serving for the built React app (web/dist).
+    # SPA fallback explicitly NEVER shadows /api, /mcp, or /healthz.
+    dist_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa_fallback(full_path: str) -> Response:
+        if (
+            full_path == "healthz"
+            or full_path.startswith("api/")
+            or full_path == "api"
+            or full_path.startswith("mcp/")
+            or full_path == "mcp"
+        ):
+            raise HTTPException(status_code=404, detail="Not Found")
+        if dist_dir.is_dir():
+            candidate = (dist_dir / full_path).resolve()
+            if (
+                full_path
+                and candidate.is_file()
+                and str(candidate).startswith(str(dist_dir.resolve()))
+            ):
+                return FileResponse(str(candidate))
+            index_file = dist_dir / "index.html"
+            if index_file.is_file():
+                return FileResponse(str(index_file))
+        raise HTTPException(status_code=404, detail="Frontend build not found")
+
     return app
 
 

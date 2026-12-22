@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.agent.graph import build_genie_graph
 from app.agent.mcp_client import MCPHttpClient
-from app.api.deps import extract_raw_token, get_current_profile, get_current_user
+from app.api.deps import get_current_profile, get_current_user
 from app.core.config import get_settings
 from app.db.models import ChatMessage, ChatSession, Profile, User
 from app.db.session import get_db, get_session_factory
@@ -124,10 +124,9 @@ async def chat_stream(
 ) -> StreamingResponse:
     """Stream SSE events (token, tool_start, tool_result, cart, preview, error, done)."""
     settings = get_settings()
-    # Resolve bearer token for the agent's internal HTTP calls to /mcp/
-    raw_token = extract_raw_token(request) or ""
-    if not raw_token:
-        raw_token = auth_service.create_mcp_token(db, user.id)
+    # Mint a short-lived server-internal credential per chat turn for loopback /mcp calls.
+    # Never reuses the user's visible MCP token or exposes a token to the client/model.
+    internal_token = auth_service.create_internal_mcp_token(db, user.id)
 
     sess = _get_or_create_session(db, user.id)
     (
@@ -161,7 +160,7 @@ async def chat_stream(
     else:
         base_url = settings.app_base_url.rstrip("/")
 
-    mcp_client = MCPHttpClient(base_url=base_url, bearer_token=raw_token)
+    mcp_client = MCPHttpClient(base_url=base_url, bearer_token=internal_token)
     queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
 
     async def emit(event: str, data: dict[str, Any]) -> None:
@@ -195,14 +194,18 @@ async def chat_stream(
 
     async def run_agent() -> None:
         hallucinated_entities = 0
+        hallucinated_violations: list[str] = []
         models_used: list[str] = []
+        no_llm_mode = False
         model_ms = 0
         tool_ms = 0
         retry_ms = 0
         try:
             final_state = await compiled.ainvoke(initial_state)
             hallucinated_entities = int(final_state.get("hallucinated_entities", 0))
+            hallucinated_violations = list(final_state.get("hallucinated_violations") or [])
             models_used = list(final_state.get("models_used") or [])
+            no_llm_mode = bool(final_state.get("no_llm_mode", False))
             model_ms = int(final_state.get("model_ms", 0))
             tool_ms = int(final_state.get("tool_ms", 0))
             retry_ms = int(final_state.get("retry_ms", 0))
@@ -245,7 +248,9 @@ async def chat_stream(
                     {
                         "session_id": sess.id,
                         "hallucinated_entities": hallucinated_entities,
+                        "hallucinated_violations": hallucinated_violations,
                         "models_used": models_used,
+                        "no_llm_mode": no_llm_mode,
                         "model_ms": model_ms,
                         "tool_ms": tool_ms,
                         "retry_ms": retry_ms,
@@ -253,6 +258,11 @@ async def chat_stream(
                 )
             )
             await queue.put(None)
+            # Revoke the short-lived internal token right after the turn completes
+            try:
+                auth_service.revoke_token(db, internal_token)
+            except Exception:  # noqa: BLE001
+                pass
 
     async def event_stream() -> AsyncGenerator[str, None]:
         task = asyncio.create_task(run_agent())

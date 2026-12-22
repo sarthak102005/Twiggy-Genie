@@ -37,6 +37,7 @@ def _send_turn(
     models: list[str] = []
     hallucinated = 0
     has_preview = False
+    violations: list[str] = []
     model_ms = 0
     tool_ms = 0
     retry_ms = 0
@@ -67,6 +68,7 @@ def _send_turn(
                 elif event_name == "done":
                     models = list(data.get("models_used") or [])
                     hallucinated = int(data.get("hallucinated_entities", 0))
+                    violations = list(data.get("hallucinated_violations") or [])
                     model_ms = int(data.get("model_ms", 0))
                     tool_ms = int(data.get("tool_ms", 0))
                     retry_ms = int(data.get("retry_ms", 0))
@@ -78,6 +80,7 @@ def _send_turn(
         "errors": errors,
         "models": models,
         "hallucinated": hallucinated,
+        "violations": violations,
         "has_preview": has_preview,
         "latency_ms": latency_ms,
         "model_ms": model_ms,
@@ -99,7 +102,8 @@ def _print_turn(label: str, user_msg: str, res: dict[str, Any]) -> None:
     if res["errors"]:
         print(f"Errors : {res['errors']}")
     if res["hallucinated"]:
-        print(f"Hallucinated entities caught: {res['hallucinated']}")
+        v_list = ", ".join(res.get("violations") or [])
+        print(f"Hallucinated entities caught: {res['hallucinated']} [{v_list}]")
     print(f"Genie  : {res['reply']}")
 
 

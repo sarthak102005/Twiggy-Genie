@@ -111,6 +111,53 @@ def create_mcp_token(db: Session, user_id: str) -> str:
     return raw
 
 
+def create_internal_mcp_token(db: Session, user_id: str) -> str:
+    """Mint a short-lived server-internal token for Genie's loopback /mcp calls.
+
+    Never exposed to the user or confused with the user's visible MCP token.
+    """
+    raw = generate_opaque_token(32)
+    db.add(
+        Token(
+            id=str(uuid.uuid4()),
+            token_hash=hash_token(raw),
+            user_id=user_id,
+            kind="internal_mcp",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+    )
+    db.commit()
+    return raw
+
+
+def revoke_user_mcp_tokens(db: Session, user_id: str) -> int:
+    """Revoke all active user-visible MCP bearer tokens for this user."""
+    now = datetime.now(UTC)
+    tokens = db.scalars(
+        select(Token).where(
+            Token.user_id == user_id,
+            Token.kind == "mcp",
+            Token.revoked_at.is_(None),
+        )
+    ).all()
+    for t in tokens:
+        t.revoked_at = now
+    db.commit()
+    return len(tokens)
+
+
+def count_active_mcp_tokens(db: Session, user_id: str) -> int:
+    """Return count of non-revoked user-visible MCP tokens for this user."""
+    tokens = db.scalars(
+        select(Token).where(
+            Token.user_id == user_id,
+            Token.kind == "mcp",
+            Token.revoked_at.is_(None),
+        )
+    ).all()
+    return len(tokens)
+
+
 def create_eval_user_and_token(
     db: Session,
     *,

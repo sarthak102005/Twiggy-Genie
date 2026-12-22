@@ -135,6 +135,14 @@ def update_my_profile(
     return _serialize_profile(user, profile)
 
 
+@router.get("/me/mcp-token", tags=["profile"])
+def get_mcp_token_status(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    return {"active_count": auth_service.count_active_mcp_tokens(db, user.id)}
+
+
 @router.post("/me/mcp-token", tags=["profile"])
 def issue_mcp_token(
     user: User = Depends(get_current_user),
@@ -142,6 +150,15 @@ def issue_mcp_token(
 ) -> dict[str, str]:
     token = auth_service.create_mcp_token(db, user.id)
     return {"token": token}
+
+
+@router.delete("/me/mcp-token", tags=["profile"])
+def revoke_mcp_tokens(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    revoked = auth_service.revoke_user_mcp_tokens(db, user.id)
+    return {"revoked": revoked}
 
 
 def get_client_ip(request: Request) -> str:

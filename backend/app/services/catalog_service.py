@@ -1,0 +1,226 @@
+"""Restaurant search and menu services.
+
+Security invariant: NEVER return or expose Restaurant.description_raw anywhere.
+"""
+
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.constants import ErrorCode
+from app.core.errors import TwiggyError
+from app.db.models import Dish, Profile, Restaurant
+from app.services.policy import compute_eta_minutes, is_dish_safe, merge_allergens
+
+
+def get_city_centroid(db: Session, city: str) -> tuple[float, float]:
+    """Return average (lat, lng) of restaurants in the given city."""
+    row = db.execute(
+        select(func.avg(Restaurant.lat), func.avg(Restaurant.lng)).where(
+            func.lower(Restaurant.city) == city.strip().lower()
+        )
+    ).one()
+    if row[0] is not None and row[1] is not None:
+        return float(row[0]), float(row[1])
+    # Fallback to overall centroid if city has no restaurants
+    overall = db.execute(select(func.avg(Restaurant.lat), func.avg(Restaurant.lng))).one()
+    return float(overall[0] or 12.97), float(overall[1] or 77.59)
+
+
+def get_user_coordinates(db: Session, profile: Profile) -> tuple[float, float]:
+    """Use profile lat/lng when present; otherwise fall back to city restaurant centroid."""
+    if profile.lat is not None and profile.lng is not None:
+        return float(profile.lat), float(profile.lng)
+    return get_city_centroid(db, profile.city)
+
+
+def _serialize_dish(dish: Dish) -> dict[str, Any]:
+    return {
+        "id": dish.id,
+        "restaurant_id": dish.restaurant_id,
+        "name": dish.name,
+        "veg_type": dish.veg_type,
+        "jain_friendly": dish.jain_friendly,
+        "spice_level": dish.spice_level,
+        "allergens": list(dish.allergens or []),
+        "price": dish.price,
+        "prep_minutes": dish.prep_minutes,
+        "rating": dish.rating,
+    }
+
+
+def search_restaurants(
+    db: Session,
+    profile: Profile,
+    *,
+    query: str | None = None,
+    cuisine: str | None = None,
+    veg_only: bool = False,
+    max_price: int | None = None,
+    min_rating: float | None = None,
+    max_eta_min: int | None = None,
+    min_spice: int | None = None,
+    exclude_allergens: list[str] | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Search restaurants in the caller's city with safe matching dishes (max 3 per restaurant).
+
+    Never returns description_raw; UI uses the synthetic subtitle '{cuisine} in {city}'.
+    """
+    forbidden = merge_allergens(profile.allergens or [], exclude_allergens)
+    user_lat, user_lng = get_user_coordinates(db, profile)
+    effective_diet = (
+        "veg" if (veg_only and profile.diet in {"nonveg", "eggetarian"}) else profile.diet
+    )
+    bounded_limit = max(1, min(int(limit), 25))
+
+    stmt = select(Restaurant).where(func.lower(Restaurant.city) == profile.city.strip().lower())
+    if cuisine:
+        stmt = stmt.where(func.lower(Restaurant.cuisine).contains(cuisine.strip().lower()))
+    if min_rating is not None:
+        stmt = stmt.where(Restaurant.rating >= float(min_rating))
+    stmt = stmt.order_by(Restaurant.is_open.desc(), Restaurant.rating.desc())
+
+    restaurants = db.scalars(stmt).all()
+    if not restaurants:
+        return []
+
+    rest_ids = [r.id for r in restaurants]
+    all_dishes = db.scalars(select(Dish).where(Dish.restaurant_id.in_(rest_ids))).all()
+    dishes_by_rest: dict[str, list[Dish]] = {}
+    for d in all_dishes:
+        dishes_by_rest.setdefault(d.restaurant_id, []).append(d)
+
+    q_lower = query.strip().lower() if query else None
+    results: list[dict[str, Any]] = []
+
+    for r in restaurants:
+        rest_name_match = bool(q_lower and q_lower in r.name.lower())
+        cuisine_match = bool(q_lower and q_lower in r.cuisine.lower())
+
+        safe_dishes: list[Dish] = []
+        for d in dishes_by_rest.get(r.id, []):
+            if not is_dish_safe(
+                diet=effective_diet,
+                forbidden_allergens=forbidden,
+                dish_veg_type=d.veg_type,
+                jain_friendly=d.jain_friendly,
+                dish_allergens=d.allergens or [],
+            ):
+                continue
+            if max_price is not None and d.price > max_price:
+                continue
+            if min_spice is not None and d.spice_level < min_spice:
+                continue
+            if q_lower and not (rest_name_match or cuisine_match or q_lower in d.name.lower()):
+                continue
+            eta = compute_eta_minutes(
+                max_prep_minutes=d.prep_minutes,
+                rest_lat=r.lat,
+                rest_lng=r.lng,
+                user_lat=user_lat,
+                user_lng=user_lng,
+            )
+            if max_eta_min is not None and eta > max_eta_min:
+                continue
+            safe_dishes.append(d)
+
+        if not safe_dishes:
+            continue
+
+        safe_dishes.sort(key=lambda x: (-x.rating, x.price))
+        top_dishes = safe_dishes[:3]
+        min_eta = min(
+            compute_eta_minutes(
+                max_prep_minutes=d.prep_minutes,
+                rest_lat=r.lat,
+                rest_lng=r.lng,
+                user_lat=user_lat,
+                user_lng=user_lng,
+            )
+            for d in top_dishes
+        )
+
+        results.append(
+            {
+                "id": r.id,
+                "name": r.name,
+                "subtitle": f"{r.cuisine} in {r.city}",
+                "city": r.city,
+                "cuisine": r.cuisine,
+                "rating": r.rating,
+                "price_band": r.price_band,
+                "open_hours": r.open_hours,
+                "is_open": r.is_open,
+                "eta_minutes": min_eta,
+                "matching_dishes": [_serialize_dish(d) for d in top_dishes],
+            }
+        )
+        if len(results) >= bounded_limit:
+            break
+
+    return results
+
+
+def get_menu(
+    db: Session,
+    profile: Profile,
+    restaurant_id: str,
+    exclude_allergens: list[str] | None = None,
+) -> dict[str, Any]:
+    """Return a restaurant's menu filtered for the caller's diet and allergens."""
+    restaurant = db.get(Restaurant, restaurant_id.strip())
+    if restaurant is None:
+        raise TwiggyError(
+            ErrorCode.NOT_FOUND,
+            f"Restaurant '{restaurant_id}' was not found.",
+            "Search for restaurants to get a valid restaurant_id.",
+            status_code=404,
+        )
+
+    forbidden = merge_allergens(profile.allergens or [], exclude_allergens)
+    dishes = db.scalars(
+        select(Dish)
+        .where(Dish.restaurant_id == restaurant.id)
+        .order_by(Dish.rating.desc(), Dish.price.asc())
+    ).all()
+
+    safe: list[dict[str, Any]] = []
+    hidden_count = 0
+    for d in dishes:
+        if is_dish_safe(
+            diet=profile.diet,
+            forbidden_allergens=forbidden,
+            dish_veg_type=d.veg_type,
+            jain_friendly=d.jain_friendly,
+            dish_allergens=d.allergens or [],
+        ):
+            safe.append(_serialize_dish(d))
+        else:
+            hidden_count += 1
+
+    user_lat, user_lng = get_user_coordinates(db, profile)
+    eta_base = compute_eta_minutes(
+        max_prep_minutes=max((d["prep_minutes"] for d in safe), default=15),
+        rest_lat=restaurant.lat,
+        rest_lng=restaurant.lng,
+        user_lat=user_lat,
+        user_lng=user_lng,
+    )
+
+    return {
+        "restaurant": {
+            "id": restaurant.id,
+            "name": restaurant.name,
+            "subtitle": f"{restaurant.cuisine} in {restaurant.city}",
+            "city": restaurant.city,
+            "cuisine": restaurant.cuisine,
+            "rating": restaurant.rating,
+            "open_hours": restaurant.open_hours,
+            "is_open": restaurant.is_open,
+            "eta_minutes": eta_base,
+        },
+        "dishes": safe,
+        "hidden_count": hidden_count,
+    }

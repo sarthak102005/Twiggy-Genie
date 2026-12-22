@@ -8,7 +8,7 @@ Built for the **India AI Open** hackathon (Round 2: AI Engineer — Build).
 
 ## Status
 - [x] Phase 0: Repo skeleton, Render blueprint, `/healthz`, MCP SDK 2.4.0 verified
-- [ ] Phase 1: Database schema, seed (120 restaurants, 3,000 dishes), auth, eval token, search, cart
+- [x] Phase 1: Database schema, seed (120 restaurants, 3,000 dishes), auth, eval token, search, cart
 - [ ] Phase 2: `policy.py`, confirmation protocol, order simulator, `/mcp` server
 - [ ] Phase 3: LLM fallback router & LangGraph agent with deterministic confirmation gate
 - [ ] Phase 4: React UI, SSE streaming, tool trace, live cart, order tracking

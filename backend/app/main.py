@@ -1,4 +1,4 @@
-"""FastAPI entry point for Twiggy Genie (Phase 0 skeleton)."""
+"""FastAPI entry point for Twiggy Genie."""
 
 import logging
 import time
@@ -7,7 +7,9 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
+from app.api.routes import router as api_router
 from app.core.config import get_settings
+from app.core.errors import TwiggyError
 from app.core.logging import configure_logging, new_request_id, request_id_var
 from app.db.session import check_db_connection
 
@@ -19,9 +21,13 @@ def create_app() -> FastAPI:
     """Build and configure the FastAPI application."""
     app = FastAPI(
         title="Twiggy Genie",
-        version="0.1.0",
+        version="0.2.0",
         description="Order food from any AI assistant, over MCP.",
     )
+
+    @app.exception_handler(TwiggyError)
+    async def twiggy_error_handler(request: Request, exc: TwiggyError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
 
     @app.middleware("http")
     async def request_id_middleware(
@@ -73,6 +79,7 @@ def create_app() -> FastAPI:
                 content={"status": "error", "db": "unreachable"},
             )
 
+    app.include_router(api_router)
     return app
 
 

@@ -1,0 +1,205 @@
+"""SSE chat API routes backed by the LangGraph Genie agent and Postgres persistence."""
+
+import asyncio
+import json
+import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.agent.graph import build_genie_graph
+from app.agent.mcp_client import MCPHttpClient
+from app.api.deps import extract_raw_token, get_current_profile, get_current_user
+from app.core.config import get_settings
+from app.db.models import ChatMessage, ChatSession, Profile, User
+from app.db.session import get_db, get_session_factory
+from app.services import auth_service, cart_service
+
+router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(default="", max_length=2000)
+    confirm: bool = False
+
+
+def _get_or_create_session(db: Session, user_id: str) -> ChatSession:
+    sess = db.scalar(
+        select(ChatSession)
+        .where(ChatSession.user_id == user_id)
+        .order_by(ChatSession.updated_at.desc())
+    )
+    if sess is None:
+        sess = ChatSession(id=str(uuid.uuid4()), user_id=user_id)
+        db.add(sess)
+        db.flush()
+    return sess
+
+
+def _load_session_context(
+    db: Session,
+    session_id: str,
+) -> tuple[list[dict[str, str]], dict[str, Any] | None]:
+    msgs = db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.created_at.asc())
+    ).all()
+    history = [
+        {"role": m.role, "content": m.content}
+        for m in msgs
+        if m.role in {"user", "assistant"}
+    ]
+    pending_preview: dict[str, Any] | None = None
+    for m in reversed(msgs):
+        if m.constraints_json and "pending_preview" in m.constraints_json:
+            pending_preview = m.constraints_json["pending_preview"]
+            break
+    return history, pending_preview
+
+
+@router.get("/history")
+def get_chat_history(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    sess = _get_or_create_session(db, user.id)
+    db.commit()
+    msgs = db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.session_id == sess.id)
+        .order_by(ChatMessage.created_at.asc())
+    ).all()
+    return {
+        "session_id": sess.id,
+        "messages": [
+            {
+                "id": m.id,
+                "role": m.role,
+                "content": m.content,
+                "tool_trace": m.tool_trace,
+                "created_at": m.created_at.isoformat(),
+            }
+            for m in msgs
+        ],
+    }
+
+
+@router.post("")
+async def chat_stream(
+    payload: ChatRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Stream SSE events (token, tool_start, tool_result, cart, preview, error, done)."""
+    settings = get_settings()
+    # Resolve bearer token for the agent's internal HTTP calls to /mcp/
+    raw_token = extract_raw_token(request) or ""
+    if not raw_token:
+        raw_token = auth_service.create_mcp_token(db, user.id)
+
+    sess = _get_or_create_session(db, user.id)
+    history, pending_preview = _load_session_context(db, sess.id)
+    cart_snapshot = cart_service.view_cart(db, profile)
+
+    # Persist user message immediately
+    user_text = payload.message.strip() or ("confirm" if payload.confirm else "")
+    db.add(
+        ChatMessage(
+            id=str(uuid.uuid4()),
+            session_id=sess.id,
+            user_id=user.id,
+            role="user",
+            content=user_text,
+        )
+    )
+    db.commit()
+
+    # Determine MCP base URL (use incoming origin in local/Render single-origin setup)
+    base_url = settings.app_base_url.rstrip("/")
+    if request.url.hostname in {"localhost", "127.0.0.1"}:
+        base_url = f"{request.url.scheme}://{request.url.netloc}"
+
+    mcp_client = MCPHttpClient(base_url=base_url, bearer_token=raw_token)
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+    async def emit(event: str, data: dict[str, Any]) -> None:
+        await queue.put((event, data))
+
+    compiled = build_genie_graph(mcp_client=mcp_client, emit=emit)
+
+    initial_state: dict[str, Any] = {
+        "user_text": user_text,
+        "confirm_pressed": payload.confirm,
+        "history": history,
+        # Privacy invariant: never send email, address, or tokens to any LLM
+        "diet": profile.diet,
+        "profile_allergens": list(profile.allergens or []),
+        "city": profile.city,
+        "default_budget": profile.default_budget,
+        "session_allergens": list(cart_snapshot.get("excluded_allergens") or []),
+        "budget_cap": cart_snapshot.get("budget_cap"),
+        "cart": cart_snapshot,
+        "pending_preview": pending_preview,
+        "tool_trace": [],
+    }
+
+    async def run_agent() -> None:
+        try:
+            final_state = await compiled.ainvoke(initial_state)
+            with get_session_factory()() as persist_db:
+                persist_db.add(
+                    ChatMessage(
+                        id=str(uuid.uuid4()),
+                        session_id=sess.id,
+                        user_id=user.id,
+                        role="assistant",
+                        content=final_state.get("final_reply", ""),
+                        tool_trace=final_state.get("tool_trace") or None,
+                        constraints_json={
+                            "pending_preview": final_state.get("pending_preview"),
+                            "session_allergens": final_state.get("session_allergens") or [],
+                            "budget_cap": final_state.get("budget_cap"),
+                        },
+                    )
+                )
+                persist_db.commit()
+        except Exception as exc:  # noqa: BLE001
+            await queue.put(
+                (
+                    "error",
+                    {
+                        "code": "AGENT_ERROR",
+                        "message": f"Something went wrong: {type(exc).__name__}",
+                        "hint": "Please try again.",
+                    },
+                )
+            )
+        finally:
+            await queue.put(("done", {"session_id": sess.id}))
+            await queue.put(None)
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        task = asyncio.create_task(run_agent())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                ev, data = item
+                yield f"event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        finally:
+            await task
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

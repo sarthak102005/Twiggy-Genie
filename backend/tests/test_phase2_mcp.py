@@ -109,8 +109,44 @@ def test_mcp_lists_8_tools_with_schemas_and_destructive_hints(mcp_client: TestCl
         for allergen in ("dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"):
             assert allergen in schema_str, f"{tname} missing Allergen enum value {allergen}"
 
+    # Strict min_spice bounds match real dataset [0..5]
+    sr_props = by_name["search_restaurants"]["inputSchema"]["properties"]
+    min_spice_schema = json.dumps(sr_props["min_spice"])
+    assert '"minimum": 0' in min_spice_schema
+    assert '"maximum": 5' in min_spice_schema
+
     assert by_name["place_order"]["annotations"]["destructiveHint"] is True
     assert by_name["cancel_order"]["annotations"]["destructiveHint"] is True
+
+
+def test_max_eta_min_filters_each_dish_individually(mcp_client: TestClient) -> None:
+    tok = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "nonveg", "allergens": [], "city": "Bengaluru"},
+    ).json()["token"]
+
+    r = _mcp_post(
+        mcp_client,
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "search_restaurants",
+                "arguments": {"max_eta_min": 25, "limit": 20},
+            },
+        },
+        token=tok,
+    )
+    assert r.status_code == 200
+    res = _parse_mcp_json(r)["result"]
+    assert res["isError"] is False
+    data = json.loads(res["content"][0]["text"])
+    assert len(data["restaurants"]) > 0
+    for rest in data["restaurants"]:
+        for d in rest["matching_dishes"]:
+            assert isinstance(d["eta_minutes"], int)
+            assert d["eta_minutes"] <= 25
 
 
 def test_mcp_minimal_calls_and_adversarial_no_description_leak(mcp_client: TestClient) -> None:

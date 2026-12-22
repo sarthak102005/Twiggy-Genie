@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
+from app.api.chat_routes import router as chat_router
 from app.api.routes import router as api_router
 from app.core.config import get_settings
 from app.core.errors import TwiggyError
@@ -90,6 +91,7 @@ def create_app() -> FastAPI:
             )
 
     app.include_router(api_router)
+    app.include_router(chat_router)
     app.mount("/mcp", mcp_app)
     return app
 

@@ -1,0 +1,327 @@
+"""6-level OpenAI-compatible LLM router with circuit breaker and DB call logging.
+
+Chain order comes from LLM_CHAIN env var (never hard-coded):
+  1. gemini:gemini-3.5-flash-lite
+  2. gemini:gemini-3.1-flash-lite
+  3. groq:openai/gpt-oss-120b
+  4. groq:qwen/qwen3.8-27b
+  5. openrouter:<free-model>
+  6. no-LLM mode (returns None so the agent falls back to structured UI controls)
+"""
+
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
+
+from app.core.config import get_settings
+from app.db.models import LLMCall
+from app.db.session import get_session_factory
+
+logger = logging.getLogger(__name__)
+
+PROVIDER_BASE_URLS: dict[str, str] = {
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+CIRCUIT_BREAKER_SECONDS = 60.0
+REQUEST_TIMEOUT_SECONDS = 20.0
+
+
+@dataclass(frozen=True)
+class ModelSlot:
+    provider: str
+    model: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.provider}:{self.model}"
+
+
+@dataclass
+class ToolCallSpec:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class LLMResponse:
+    content: str
+    tool_calls: list[ToolCallSpec]
+    provider: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    latency_ms: int
+    fallback_reason: str | None = None
+
+
+def parse_llm_chain(chain_str: str) -> list[ModelSlot]:
+    """Parse comma-separated 'provider:model' entries from LLM_CHAIN env var."""
+    slots: list[ModelSlot] = []
+    for raw in chain_str.split(","):
+        item = raw.strip()
+        if not item or ":" not in item:
+            continue
+        provider, model = item.split(":", 1)
+        p = provider.strip().lower()
+        m = model.strip()
+        if p in PROVIDER_BASE_URLS and m:
+            slots.append(ModelSlot(provider=p, model=m))
+    return slots
+
+
+def _get_api_key(provider: str) -> str:
+    settings = get_settings()
+    if provider == "gemini":
+        return settings.gemini_api_key.strip()
+    if provider == "groq":
+        return settings.groq_api_key.strip()
+    if provider == "openrouter":
+        return settings.openrouter_api_key.strip()
+    return ""
+
+
+class CircuitBreaker:
+    """In-memory per-model circuit breaker (60s open window on failure)."""
+
+    def __init__(self, cooldown_seconds: float = CIRCUIT_BREAKER_SECONDS) -> None:
+        self.cooldown_seconds = cooldown_seconds
+        self._open_until: dict[str, float] = {}
+
+    def is_open(self, model_key: str) -> bool:
+        until = self._open_until.get(model_key, 0.0)
+        if until <= time.monotonic():
+            self._open_until.pop(model_key, None)
+            return False
+        return True
+
+    def trip(self, model_key: str, retry_after_seconds: float | None = None) -> None:
+        delay = self.cooldown_seconds
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            delay = min(max(retry_after_seconds, 1.0), 300.0)
+        self._open_until[model_key] = time.monotonic() + delay
+
+
+def _log_llm_call(
+    *,
+    provider: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    latency_ms: int,
+    fallback_reason: str | None,
+) -> None:
+    try:
+        with get_session_factory()() as db:
+            db.add(
+                LLMCall(
+                    id=str(uuid.uuid4()),
+                    provider=provider,
+                    model=model,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    latency_ms=latency_ms,
+                    fallback_reason=fallback_reason[:250] if fallback_reason else None,
+                )
+            )
+            db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to log llm_call: %s", type(exc).__name__)
+
+
+def _parse_retry_after(exc: APIStatusError) -> float | None:
+    try:
+        raw = exc.response.headers.get("retry-after")
+        if raw is not None:
+            return float(raw)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _log_rate_limit_headers(provider: str, model: str, headers: Any) -> None:
+    interesting = {
+        k: v
+        for k, v in dict(headers or {}).items()
+        if "ratelimit" in k.lower() or "retry-after" in k.lower()
+    }
+    if interesting:
+        logger.info("Rate limit headers for %s:%s -> %s", provider, model, interesting)
+
+
+class LLMRouter:
+    """Routes chat-with-tools requests across the configured fallback chain."""
+
+    def __init__(self, chain: list[ModelSlot] | None = None) -> None:
+        self._explicit_chain = chain
+        self.breaker = CircuitBreaker()
+        self._logged_headers: set[str] = set()
+
+    def get_chain(self) -> list[ModelSlot]:
+        if self._explicit_chain is not None:
+            return list(self._explicit_chain)
+        return parse_llm_chain(get_settings().llm_chain)
+
+    def _ordered_slots(self, preferred_provider: str | None) -> list[ModelSlot]:
+        chain = self.get_chain()
+        if not preferred_provider:
+            return chain
+        same = [s for s in chain if s.provider == preferred_provider]
+        other = [s for s in chain if s.provider != preferred_provider]
+        return same + other
+
+    async def _call_slot(
+        self,
+        slot: ModelSlot,
+        api_key: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> tuple[str, list[ToolCallSpec], int, int]:
+        client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=PROVIDER_BASE_URLS[slot.provider],
+            timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS),
+            max_retries=0,
+        )
+        raw_resp = await client.chat.completions.with_raw_response.create(
+            model=slot.model,
+            messages=messages,  # type: ignore[arg-type]
+            tools=tools if tools else None,  # type: ignore[arg-type]
+            tool_choice="auto" if tools else None,
+            temperature=0.2,
+        )
+        if slot.key not in self._logged_headers:
+            _log_rate_limit_headers(slot.provider, slot.model, raw_resp.headers)
+            self._logged_headers.add(slot.key)
+
+        completion = raw_resp.parse()
+        choice = completion.choices[0].message
+        content = choice.content or ""
+        usage = completion.usage
+        in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+        out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+
+        parsed_calls: list[ToolCallSpec] = []
+        for tc in choice.tool_calls or []:
+            args = json.loads(tc.function.arguments or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("Tool arguments must be a JSON object")
+            parsed_calls.append(
+                ToolCallSpec(id=tc.id, name=tc.function.name, arguments=args)
+            )
+        return content, parsed_calls, in_tok, out_tok
+
+    async def complete(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        preferred_provider: str | None = None,
+    ) -> LLMResponse | None:
+        """Try each available model in order; return None if falling through to no-LLM mode."""
+        last_reason: str | None = None
+
+        for slot in self._ordered_slots(preferred_provider):
+            api_key = _get_api_key(slot.provider)
+            if not api_key:
+                last_reason = f"missing_key:{slot.provider}"
+                continue
+            if self.breaker.is_open(slot.key):
+                last_reason = f"circuit_open:{slot.key}"
+                continue
+
+            # Allow one retry on invalid tool JSON arguments per slot
+            for attempt in range(2):
+                start = time.perf_counter()
+                try:
+                    content, tool_calls, in_tok, out_tok = await self._call_slot(
+                        slot, api_key, messages, tools
+                    )
+                    latency_ms = int((time.perf_counter() - start) * 1000)
+                    _log_llm_call(
+                        provider=slot.provider,
+                        model=slot.model,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        latency_ms=latency_ms,
+                        fallback_reason=last_reason,
+                    )
+                    return LLMResponse(
+                        content=content,
+                        tool_calls=tool_calls,
+                        provider=slot.provider,
+                        model=slot.model,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        latency_ms=latency_ms,
+                        fallback_reason=last_reason,
+                    )
+                except (json.JSONDecodeError, ValueError) as exc:
+                    latency_ms = int((time.perf_counter() - start) * 1000)
+                    last_reason = f"invalid_tool_args:{slot.key}"
+                    _log_llm_call(
+                        provider=slot.provider,
+                        model=slot.model,
+                        input_tokens=0,
+                        output_tokens=0,
+                        latency_ms=latency_ms,
+                        fallback_reason=last_reason,
+                    )
+                    logger.warning(
+                        "Invalid tool args from %s (attempt %d): %s",
+                        slot.key,
+                        attempt + 1,
+                        exc,
+                    )
+                    if attempt == 0:
+                        continue
+                    self.breaker.trip(slot.key)
+                    break
+                except APIStatusError as exc:
+                    latency_ms = int((time.perf_counter() - start) * 1000)
+                    code = exc.status_code
+                    retry_after = _parse_retry_after(exc)
+                    last_reason = f"http_{code}:{slot.key}"
+                    _log_llm_call(
+                        provider=slot.provider,
+                        model=slot.model,
+                        input_tokens=0,
+                        output_tokens=0,
+                        latency_ms=latency_ms,
+                        fallback_reason=last_reason,
+                    )
+                    if code == 429 or code >= 500:
+                        self.breaker.trip(slot.key, retry_after_seconds=retry_after)
+                    else:
+                        self.breaker.trip(slot.key)
+                    break
+                except (APITimeoutError, APIConnectionError, httpx.TimeoutException) as exc:
+                    latency_ms = int((time.perf_counter() - start) * 1000)
+                    last_reason = f"timeout_or_conn:{slot.key}:{type(exc).__name__}"
+                    _log_llm_call(
+                        provider=slot.provider,
+                        model=slot.model,
+                        input_tokens=0,
+                        output_tokens=0,
+                        latency_ms=latency_ms,
+                        fallback_reason=last_reason,
+                    )
+                    self.breaker.trip(slot.key)
+                    break
+
+        return None
+
+
+_default_router = LLMRouter()
+
+
+def get_llm_router() -> LLMRouter:
+    return _default_router

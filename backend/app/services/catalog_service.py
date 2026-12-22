@@ -35,7 +35,7 @@ def get_user_coordinates(db: Session, profile: Profile) -> tuple[float, float]:
     return get_city_centroid(db, profile.city)
 
 
-def _serialize_dish(dish: Dish) -> dict[str, Any]:
+def _serialize_dish(dish: Dish, eta_minutes: int | None = None) -> dict[str, Any]:
     return {
         "id": dish.id,
         "restaurant_id": dish.restaurant_id,
@@ -47,6 +47,7 @@ def _serialize_dish(dish: Dish) -> dict[str, Any]:
         "price": dish.price,
         "prep_minutes": dish.prep_minutes,
         "rating": dish.rating,
+        "eta_minutes": eta_minutes,
     }
 
 
@@ -99,7 +100,7 @@ def search_restaurants(
         rest_name_match = bool(q_lower and q_lower in r.name.lower())
         cuisine_match = bool(q_lower and q_lower in r.cuisine.lower())
 
-        safe_dishes: list[Dish] = []
+        safe_dishes: list[tuple[Dish, int]] = []
         for d in dishes_by_rest.get(r.id, []):
             if not is_dish_safe(
                 diet=effective_diet,
@@ -124,23 +125,14 @@ def search_restaurants(
             )
             if max_eta_min is not None and eta > max_eta_min:
                 continue
-            safe_dishes.append(d)
+            safe_dishes.append((d, eta))
 
         if not safe_dishes:
             continue
 
-        safe_dishes.sort(key=lambda x: (-x.rating, x.price))
+        safe_dishes.sort(key=lambda pair: (-pair[0].rating, pair[0].price))
         top_dishes = safe_dishes[:3]
-        min_eta = min(
-            compute_eta_minutes(
-                max_prep_minutes=d.prep_minutes,
-                rest_lat=r.lat,
-                rest_lng=r.lng,
-                user_lat=user_lat,
-                user_lng=user_lng,
-            )
-            for d in top_dishes
-        )
+        min_eta = min(eta for _, eta in top_dishes)
 
         results.append(
             {
@@ -154,7 +146,7 @@ def search_restaurants(
                 "open_hours": r.open_hours,
                 "is_open": r.is_open,
                 "eta_minutes": min_eta,
-                "matching_dishes": [_serialize_dish(d) for d in top_dishes],
+                "matching_dishes": [_serialize_dish(d, eta) for d, eta in top_dishes],
             }
         )
         if len(results) >= bounded_limit:
@@ -186,6 +178,7 @@ def get_menu(
         .order_by(Dish.rating.desc(), Dish.price.asc())
     ).all()
 
+    user_lat, user_lng = get_user_coordinates(db, profile)
     safe: list[dict[str, Any]] = []
     hidden_count = 0
     for d in dishes:
@@ -196,18 +189,18 @@ def get_menu(
             jain_friendly=d.jain_friendly,
             dish_allergens=d.allergens or [],
         ):
-            safe.append(_serialize_dish(d))
+            d_eta = compute_eta_minutes(
+                max_prep_minutes=d.prep_minutes,
+                rest_lat=restaurant.lat,
+                rest_lng=restaurant.lng,
+                user_lat=user_lat,
+                user_lng=user_lng,
+            )
+            safe.append(_serialize_dish(d, d_eta))
         else:
             hidden_count += 1
 
-    user_lat, user_lng = get_user_coordinates(db, profile)
-    eta_base = compute_eta_minutes(
-        max_prep_minutes=max((d["prep_minutes"] for d in safe), default=15),
-        rest_lat=restaurant.lat,
-        rest_lng=restaurant.lng,
-        user_lat=user_lat,
-        user_lng=user_lng,
-    )
+    eta_base = min((d["eta_minutes"] for d in safe), default=15)
 
     return {
         "restaurant": {

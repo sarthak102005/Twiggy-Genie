@@ -1,0 +1,79 @@
+"""FastAPI entry point for Twiggy Genie (Phase 0 skeleton)."""
+
+import logging
+import time
+from collections.abc import Awaitable, Callable
+
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+
+from app.core.config import get_settings
+from app.core.logging import configure_logging, new_request_id, request_id_var
+from app.db.session import check_db_connection
+
+configure_logging()
+logger = logging.getLogger(__name__)
+
+
+def create_app() -> FastAPI:
+    """Build and configure the FastAPI application."""
+    app = FastAPI(
+        title="Twiggy Genie",
+        version="0.1.0",
+        description="Order food from any AI assistant, over MCP.",
+    )
+
+    @app.middleware("http")
+    async def request_id_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        req_id = request.headers.get("X-Request-ID") or new_request_id()
+        token = request_id_var.set(req_id)
+        start = time.perf_counter()
+        try:
+            response = await call_next(request)
+        finally:
+            duration_ms = (time.perf_counter() - start) * 1000
+            request_id_var.reset(token)
+        response.headers["X-Request-ID"] = req_id
+        logger.info(
+            "%s %s -> %s (%.1fms)",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
+        return response
+
+    @app.get("/healthz", tags=["system"])
+    async def healthz() -> dict[str, str]:
+        """Liveness check. Must NEVER query the database so Neon can sleep."""
+        return {"status": "ok", "service": "twiggy-genie"}
+
+    @app.get("/api/status", tags=["system"])
+    async def api_status() -> JSONResponse:
+        """Readiness check that reports config and optional DB connectivity."""
+        settings = get_settings()
+        if not settings.normalized_database_url:
+            return JSONResponse(
+                status_code=200,
+                content={"status": "degraded", "db": "unconfigured"},
+            )
+        try:
+            ok = check_db_connection()
+            return JSONResponse(
+                status_code=200 if ok else 503,
+                content={"status": "ok" if ok else "error", "db": "connected" if ok else "failed"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Database connectivity check failed: %s", type(exc).__name__)
+            return JSONResponse(
+                status_code=503,
+                content={"status": "error", "db": "unreachable"},
+            )
+
+    return app
+
+
+app = create_app()

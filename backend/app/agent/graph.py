@@ -33,6 +33,13 @@ from app.agent.grounding import (
     validate_reply_grounding,
 )
 from app.agent.mcp_client import FORBIDDEN_LLM_TOOLS, MCPHttpClient
+from app.agent.options import (
+    allowed_dish_ids_from_state,
+    extract_options_from_tool_result,
+    format_options_for_prompt,
+    is_cancel_command,
+    resolve_option_pick,
+)
 from app.llm.router import LLMRouter, ToolCallSpec, get_llm_router
 
 logger = logging.getLogger(__name__)
@@ -80,9 +87,12 @@ class AgentState(TypedDict, total=False):
     hallucinated_entities: int
     regen_attempted: bool
     auto_alt_fetched: bool
-    # Cart & pending preview
+    # Cart & pending preview & persisted real options
     cart: dict[str, Any]
     pending_preview: dict[str, Any] | None
+    last_options: list[dict[str, Any]]
+    picked_option: dict[str, Any] | None
+    picked_qty: int
     # Working LLM loop state
     messages: list[dict[str, Any]]
     pending_tool_calls: list[dict[str, Any]]
@@ -142,8 +152,37 @@ def build_genie_graph(
         )
         merged_budget = merge_budget_caps(state.get("budget_cap"), new_budget)
 
-        # Check clarifying question before calling the LLM
+        # Deterministic option pick resolution (ordinal, dish_id, or exact name) — 0 LLM calls!
+        last_options = list(state.get("last_options") or [])
+        picked = resolve_option_pick(text, last_options)
+        if picked is not None:
+            opt, qty = picked
+            return {
+                "pending_preview": pending,
+                "session_allergens": merged_allergens,
+                "budget_cap": merged_budget,
+                "min_spice": min_spice,
+                "max_spice": max_spice,
+                "last_options": last_options,
+                "picked_option": opt,
+                "picked_qty": qty,
+                "hallucinated_entities": 0,
+                "route": "pick_option",
+            }
+
+        # Deterministic cancel/clear cart command (also works in no-LLM mode!) — 0 LLM calls!
         cart = state.get("cart") or {}
+        if is_cancel_command(text) and bool(cart.get("items")):
+            return {
+                "pending_preview": None,
+                "session_allergens": merged_allergens,
+                "budget_cap": None,
+                "last_options": last_options,
+                "hallucinated_entities": 0,
+                "route": "clear_cart",
+            }
+
+        # Check clarifying question before calling the LLM
         cart_empty = not bool(cart.get("items"))
         clarify_q = needs_clarification(text, cart_is_empty=cart_empty)
         if clarify_q:
@@ -153,6 +192,7 @@ def build_genie_graph(
                 "budget_cap": merged_budget,
                 "min_spice": min_spice,
                 "max_spice": max_spice,
+                "last_options": last_options,
                 "hallucinated_entities": 0,
                 "final_reply": clarify_q,
                 "route": "clarify",
@@ -167,7 +207,8 @@ def build_genie_graph(
             f"Session hard budget cap: {merged_budget}\n"
             f"Spice filter: min_spice={min_spice}, max_spice={max_spice}\n"
             f"Profile default budget (soft warning only): {state.get('default_budget')}\n"
-            f"{_cart_summary(cart)}"
+            f"{_cart_summary(cart)}\n"
+            f"{format_options_for_prompt(last_options)}"
         )
         msgs: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + constraints_block},
@@ -232,6 +273,91 @@ def build_genie_graph(
             "tool_trace": trace,
         }
 
+    async def pick_option_node(state: AgentState) -> dict[str, Any]:
+        """Deterministically add a resolved option to cart and preview — 0 LLM calls."""
+        opt = state.get("picked_option") or {}
+        qty = int(state.get("picked_qty") or 1)
+        dish_id = str(opt.get("dish_id", ""))
+        trace = list(state.get("tool_trace") or [])
+        add_args: dict[str, Any] = {"dish_id": dish_id, "quantity": qty}
+        if state.get("session_allergens"):
+            add_args["exclude_allergens"] = list(state["session_allergens"])
+        if state.get("budget_cap") is not None:
+            add_args["budget_cap"] = state["budget_cap"]
+
+        await _emit("tool_start", {"tool": "add_to_cart", "arguments": add_args})
+        is_err, cart_data = await mcp_client.call_tool("add_to_cart", add_args)
+        await _emit("tool_result", {"tool": "add_to_cart", "is_error": is_err, "result": cart_data})
+        trace.append(
+            {"tool": "add_to_cart", "arguments": add_args, "is_error": is_err, "result": cart_data}
+        )
+
+        if is_err:
+            reply = f"Couldn't add {opt.get('name', dish_id)}: {cart_data.get('message', '')}"
+            await _emit("error", cart_data)
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "tool_trace": trace}
+
+        await _emit("cart", cart_data)
+        await _emit("tool_start", {"tool": "preview_order", "arguments": {}})
+        p_err, preview_data = await mcp_client.call_tool("preview_order", {})
+        await _emit(
+            "tool_result",
+            {"tool": "preview_order", "is_error": p_err, "result": preview_data},
+        )
+        trace.append(
+            {"tool": "preview_order", "arguments": {}, "is_error": p_err, "result": preview_data}
+        )
+
+        if p_err:
+            reply = (
+                f"Added {qty}x {opt.get('name', dish_id)} to your cart. "
+                f"{preview_data.get('message', '')} {preview_data.get('hint', '')}"
+            )
+            await _emit("error", preview_data)
+            await _emit("token", {"text": reply})
+            return {"cart": cart_data, "final_reply": reply, "tool_trace": trace}
+
+        await _emit("preview", preview_data)
+        reply = (
+            f"Added {qty}x {opt.get('name', dish_id)} from {opt.get('restaurant_name', '')}. "
+            f"Total: ₹{preview_data['total']} | ETA: {preview_data['eta_minutes']} min. "
+            "Reply 'yes' or click Confirm to place your order."
+        )
+        await _emit("token", {"text": reply})
+        return {
+            "cart": cart_data,
+            "pending_preview": preview_data,
+            "final_reply": reply,
+            "tool_trace": trace,
+        }
+
+    async def clear_cart_node(state: AgentState) -> dict[str, Any]:
+        """Deterministically clear the cart (works in no-LLM mode too) — 0 LLM calls."""
+        cart = state.get("cart") or {}
+        trace = list(state.get("tool_trace") or [])
+        last_cart = cart
+        for it in list(cart.get("items") or []):
+            args = {"dish_id": it["dish_id"], "quantity": 0, "mode": "set"}
+            await _emit("tool_start", {"tool": "add_to_cart", "arguments": args})
+            is_err, res = await mcp_client.call_tool("add_to_cart", args)
+            await _emit("tool_result", {"tool": "add_to_cart", "is_error": is_err, "result": res})
+            trace.append(
+                {"tool": "add_to_cart", "arguments": args, "is_error": is_err, "result": res}
+            )
+            if not is_err:
+                last_cart = res
+        await _emit("cart", last_cart)
+        reply = "Your cart is now empty."
+        await _emit("token", {"text": reply})
+        return {
+            "cart": last_cart,
+            "pending_preview": None,
+            "budget_cap": None,
+            "final_reply": reply,
+            "tool_trace": trace,
+        }
+
     async def clarify_node(state: AgentState) -> dict[str, Any]:
         reply = state.get("final_reply", "What would you like to order?")
         await _emit("token", {"text": reply})
@@ -270,11 +396,11 @@ def build_genie_graph(
         model_calls += 1
         msgs = list(state.get("messages") or [])
         if resp.tool_calls:
-            # Append OpenAI assistant tool_calls message
+            # Use empty string "" instead of None for portability across Gemini & Groq
             msgs.append(
                 {
                     "role": "assistant",
-                    "content": resp.content or None,
+                    "content": resp.content or "",
                     "tool_calls": [
                         {
                             "id": tc.id,
@@ -313,16 +439,16 @@ def build_genie_graph(
             hallucinated += check.hallucinated_count
             logger.warning("Grounded reply check failed: %s", check.violations)
             if not state.get("regen_attempted", False) and model_calls < MAX_MODEL_CALLS:
-                # Discard hallucinated reply and regenerate once with strict grounding note
+                # Use role="user" note (NOT a second system message — Gemini/Groq return HTTP 400!)
                 msgs.append(
                     {
-                        "role": "system",
+                        "role": "user",
                         "content": (
-                            "Your previous draft mentioned ungrounded items not returned by any "
-                            f"tool ({', '.join(check.violations)}). Discard it. Reply again "
-                            "using ONLY exact restaurant names, dish names, prices, and ETAs "
-                            "present in the tool results above. If nothing matched, say so "
-                            "honestly and offer only tool-returned alternatives."
+                            "[GROUNDING CHECK FAILED] Your previous draft mentioned ungrounded "
+                            f"items not returned by any tool ({', '.join(check.violations)}). "
+                            "Discard it and reply using ONLY exact restaurant names, dish names, "
+                            "prices, and ETAs from the tool results above. If nothing matched, "
+                            "say so honestly and offer only tool-returned alternatives."
                         ),
                     }
                 )
@@ -408,6 +534,45 @@ def build_genie_graph(
             if tc.name == "add_to_cart" and budget_cap is not None:
                 args["budget_cap"] = merge_budget_caps(args.get("budget_cap"), budget_cap)
 
+            # Guard add_to_cart against model-invented dish_ids (e.g. "pav_bhaji_special")
+            if tc.name == "add_to_cart":
+                req_id = str(args.get("dish_id", "")).strip()
+                allowed_ids = allowed_dish_ids_from_state(
+                    last_options=state.get("last_options"),
+                    tool_trace=trace,
+                    cart=cart,
+                )
+                if req_id not in allowed_ids:
+                    bad_payload = {
+                        "code": "INVALID_DISH_ID",
+                        "message": f"Dish ID '{req_id}' was not returned by any tool.",
+                        "hint": (
+                            "Use ONLY an exact dish_id from search_restaurants, get_menu, "
+                            "or shown options. Do not invent IDs."
+                        ),
+                    }
+                    trace.append(
+                        {
+                            "tool": tc.name,
+                            "arguments": args,
+                            "is_error": True,
+                            "result": bad_payload,
+                        }
+                    )
+                    await _emit(
+                        "tool_result",
+                        {"tool": tc.name, "is_error": True, "result": bad_payload},
+                    )
+                    await _emit("error", {"tool": tc.name, **bad_payload})
+                    msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json.dumps(bad_payload),
+                        }
+                    )
+                    continue
+
             tool_calls_used += 1
             await _emit("tool_start", {"tool": tc.name, "arguments": args})
             is_err, payload = await mcp_client.call_tool(tc.name, args)
@@ -419,7 +584,11 @@ def build_genie_graph(
             if is_err:
                 await _emit("error", {"tool": tc.name, **payload})
             else:
-                if tc.name in {"add_to_cart", "view_cart"}:
+                if tc.name in {"search_restaurants", "get_menu"}:
+                    extracted = extract_options_from_tool_result(tc.name, payload)
+                    if extracted:
+                        state = {**state, "last_options": extracted}
+                elif tc.name in {"add_to_cart", "view_cart"}:
                     cart = payload
                     await _emit("cart", payload)
                 elif tc.name == "preview_order":
@@ -467,13 +636,16 @@ def build_genie_graph(
                     }
                 )
                 if not a_err:
+                    alt_opts = extract_options_from_tool_result("search_restaurants", a_payload)
+                    if alt_opts:
+                        state = {**state, "last_options": alt_opts}
                     msgs.append(
                         {
-                            "role": "system",
+                            "role": "user",
                             "content": (
-                                "The requested item/restaurant was not found. Use ONLY these real "
-                                "safe alternatives from search_restaurants (never invent names): "
-                                + trim_tool_result(a_payload)
+                                "[SAFE ALTERNATIVES] The requested item/restaurant was not found. "
+                                "Use ONLY these real safe alternatives from search_restaurants "
+                                "(never invent names): " + trim_tool_result(a_payload)
                             ),
                         }
                     )
@@ -485,6 +657,7 @@ def build_genie_graph(
             "tool_calls": tool_calls_used,
             "cart": cart,
             "pending_preview": pending_preview,
+            "last_options": list(state.get("last_options") or []),
             "pending_tool_calls": [],
             "auto_alt_fetched": bool(state.get("auto_alt_fetched", False)),
             "route": "agent_llm",
@@ -492,12 +665,10 @@ def build_genie_graph(
 
     def _route_after_entry(
         state: AgentState,
-    ) -> Literal["place_order_gate", "clarify", "agent_llm"]:
+    ) -> Literal["place_order_gate", "pick_option", "clear_cart", "clarify", "agent_llm"]:
         r = state.get("route", "agent_llm")
-        if r == "place_order_gate":
-            return "place_order_gate"
-        if r == "clarify":
-            return "clarify"
+        if r in {"place_order_gate", "pick_option", "clear_cart", "clarify"}:
+            return r  # type: ignore[return-value]
         return "agent_llm"
 
     def _route_after_llm(
@@ -516,6 +687,8 @@ def build_genie_graph(
     graph = StateGraph(AgentState)
     graph.add_node("entry_router", entry_router)
     graph.add_node("place_order_gate", place_order_gate)
+    graph.add_node("pick_option", pick_option_node)
+    graph.add_node("clear_cart", clear_cart_node)
     graph.add_node("clarify", clarify_node)
     graph.add_node("agent_llm", agent_llm)
     graph.add_node("execute_tools", execute_tools)
@@ -523,6 +696,8 @@ def build_genie_graph(
     graph.add_edge(START, "entry_router")
     graph.add_conditional_edges("entry_router", _route_after_entry)
     graph.add_edge("place_order_gate", END)
+    graph.add_edge("pick_option", END)
+    graph.add_edge("clear_cart", END)
     graph.add_edge("clarify", END)
     graph.add_conditional_edges("agent_llm", _route_after_llm)
     graph.add_conditional_edges("execute_tools", _route_after_tools)

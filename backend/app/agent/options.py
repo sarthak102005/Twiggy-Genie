@@ -1,0 +1,180 @@
+"""Deterministic option tracking and pick resolution (no invented dish_ids allowed)."""
+
+import re
+from typing import Any
+
+_ORDINAL_MAP: dict[str, int] = {
+    "1": 0,
+    "1st": 0,
+    "first": 0,
+    "one": 0,
+    "2": 1,
+    "2nd": 1,
+    "second": 1,
+    "two": 1,
+    "3": 2,
+    "3rd": 2,
+    "third": 2,
+    "three": 2,
+    "4": 3,
+    "4th": 3,
+    "fourth": 3,
+    "5": 4,
+    "5th": 4,
+    "fifth": 4,
+}
+
+_ORDINAL_PICK_RE = re.compile(
+    r"^\s*(?:(?:i(?:'d| would)?\s+like|add|order|pick|choose|give\s+me|get|take|select)\s+)?"
+    r"(?:the\s+|option\s+|number\s+|#\s*)?"
+    r"(1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth|[1-5])"
+    r"(?:\s+(?:one|option|dish|item))?"
+    r"[.!\s]*$",
+    re.IGNORECASE,
+)
+
+_CANCEL_RE = re.compile(
+    r"^\s*(?:cancel|cancel\s+(?:my\s+)?(?:order|cart)|clear\s+cart|empty\s+cart|never\s*mind)[.!\s]*$",
+    re.IGNORECASE,
+)
+
+_QTY_RE = re.compile(
+    r"\b(?:qty|quantity|x)\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:plates?|orders?|of)\b",
+    re.I,
+)
+
+
+def extract_options_from_tool_result(
+    tool_name: str,
+    result: dict[str, Any],
+    max_options: int = 6,
+) -> list[dict[str, Any]]:
+    """Extract persisted real dish options from search_restaurants or get_menu results."""
+    options: list[dict[str, Any]] = []
+    if tool_name == "search_restaurants":
+        for r in result.get("restaurants") or []:
+            r_id = r.get("id")
+            r_name = r.get("name", "")
+            for d in r.get("matching_dishes") or []:
+                did = d.get("id")
+                if not did:
+                    continue
+                options.append(
+                    {
+                        "dish_id": str(did),
+                        "name": str(d.get("name", "")),
+                        "restaurant_id": str(r_id or d.get("restaurant_id", "")),
+                        "restaurant_name": str(r_name),
+                        "price": int(d.get("price", 0)),
+                        "eta_minutes": d.get("eta_minutes") or r.get("eta_minutes"),
+                    }
+                )
+                if len(options) >= max_options:
+                    return options
+    elif tool_name == "get_menu":
+        rest = result.get("restaurant") or {}
+        r_id = rest.get("id", "")
+        r_name = rest.get("name", "")
+        for d in result.get("dishes") or []:
+            did = d.get("id")
+            if not did:
+                continue
+            options.append(
+                {
+                    "dish_id": str(did),
+                    "name": str(d.get("name", "")),
+                    "restaurant_id": str(r_id),
+                    "restaurant_name": str(r_name),
+                    "price": int(d.get("price", 0)),
+                    "eta_minutes": d.get("eta_minutes") or rest.get("eta_minutes"),
+                }
+            )
+            if len(options) >= max_options:
+                return options
+    return options
+
+
+def allowed_dish_ids_from_state(
+    *,
+    last_options: list[dict[str, Any]] | None,
+    tool_trace: list[dict[str, Any]] | None,
+    cart: dict[str, Any] | None,
+) -> set[str]:
+    """Collect every verified real dish_id known in this session."""
+    ids: set[str] = set()
+    for opt in last_options or []:
+        if opt.get("dish_id"):
+            ids.add(str(opt["dish_id"]))
+    for it in (cart or {}).get("items") or []:
+        if it.get("dish_id"):
+            ids.add(str(it["dish_id"]))
+    for entry in tool_trace or []:
+        if entry.get("is_error"):
+            continue
+        tname = entry.get("tool")
+        res = entry.get("result") or {}
+        if tname in {"search_restaurants", "get_menu"}:
+            for opt in extract_options_from_tool_result(tname, res, max_options=50):
+                ids.add(opt["dish_id"])
+        elif tname in {"add_to_cart", "view_cart"}:
+            for it in res.get("items") or []:
+                if it.get("dish_id"):
+                    ids.add(str(it["dish_id"]))
+    return ids
+
+
+def resolve_option_pick(
+    text: str,
+    last_options: list[dict[str, Any]] | None,
+) -> tuple[dict[str, Any], int] | None:
+    """Resolve user pick by ordinal ('first', '2nd', '1') or exact/substring dish name."""
+    if not last_options:
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    qty = 1
+    qm = _QTY_RE.search(stripped)
+    if qm:
+        raw_q = int(qm.group(1) or qm.group(2))
+        if 1 <= raw_q <= 20:
+            qty = raw_q
+
+    # 1. Ordinal pick ("the first", "second one", "2", "3rd")
+    om = _ORDINAL_PICK_RE.match(stripped)
+    if om:
+        key = om.group(1).lower()
+        idx = _ORDINAL_MAP.get(key)
+        if idx is not None and 0 <= idx < len(last_options):
+            return last_options[idx], qty
+
+    # 2. Direct dish_id mention (e.g. "add D0001")
+    lower = stripped.lower()
+    for opt in last_options:
+        if opt["dish_id"].lower() in lower:
+            return opt, qty
+
+    # 3. Dish name match (only when unambiguous or exact)
+    exact_matches = [opt for opt in last_options if opt["name"].lower() in lower]
+    if len(exact_matches) == 1:
+        return exact_matches[0], qty
+    return None
+
+
+def is_cancel_command(text: str) -> bool:
+    """Detect simple cancel/clear cart commands for deterministic & no-LLM handling."""
+    return bool(_CANCEL_RE.match(text))
+
+
+def format_options_for_prompt(options: list[dict[str, Any]]) -> str:
+    """Format persisted options with REAL dish_ids so the LLM never invents IDs."""
+    if not options:
+        return "Shown options: none"
+    lines = ["Shown options (use ONLY these exact dish_ids for add_to_cart):"]
+    for i, opt in enumerate(options, start=1):
+        lines.append(
+            f"  {i}. dish_id={opt['dish_id']} | {opt['name']} at {opt['restaurant_name']} "
+            f"| ₹{opt['price']}"
+        )
+    return "\n".join(lines)

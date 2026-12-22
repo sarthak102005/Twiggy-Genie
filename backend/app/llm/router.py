@@ -303,10 +303,11 @@ class LLMRouter:
                         fallback_reason=last_reason,
                     )
                     logger.warning(
-                        "Invalid tool args from %s (attempt %d): %s",
+                        "LLM slot %s failed (%s, %dms): %s",
                         slot.key,
-                        attempt + 1,
-                        exc,
+                        last_reason,
+                        latency_ms,
+                        type(exc).__name__,
                     )
                     if attempt == 0:
                         continue
@@ -317,6 +318,12 @@ class LLMRouter:
                     code = exc.status_code
                     retry_after = _parse_retry_after(exc)
                     last_reason = f"http_{code}:{slot.key}"
+                    logger.warning(
+                        "LLM slot %s failed (%s, %dms)",
+                        slot.key,
+                        last_reason,
+                        latency_ms,
+                    )
                     _log_llm_call(
                         provider=slot.provider,
                         model=slot.model,
@@ -338,6 +345,12 @@ class LLMRouter:
                 ) as exc:
                     latency_ms = int((time.perf_counter() - start) * 1000)
                     last_reason = f"timeout_or_conn:{slot.key}:{type(exc).__name__}"
+                    logger.warning(
+                        "LLM slot %s failed (%s, %dms)",
+                        slot.key,
+                        last_reason,
+                        latency_ms,
+                    )
                     _log_llm_call(
                         provider=slot.provider,
                         model=slot.model,

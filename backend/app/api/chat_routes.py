@@ -46,7 +46,7 @@ def _get_or_create_session(db: Session, user_id: str) -> ChatSession:
 def _load_session_context(
     db: Session,
     session_id: str,
-) -> tuple[list[dict[str, str]], dict[str, Any] | None]:
+) -> tuple[list[dict[str, str]], dict[str, Any] | None, list[dict[str, Any]]]:
     msgs = db.scalars(
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id)
@@ -58,11 +58,18 @@ def _load_session_context(
         if m.role in {"user", "assistant"}
     ]
     pending_preview: dict[str, Any] | None = None
+    seen_preview = False
+    last_options: list[dict[str, Any]] = []
     for m in reversed(msgs):
-        if m.constraints_json and "pending_preview" in m.constraints_json:
-            pending_preview = m.constraints_json["pending_preview"]
-            break
-    return history, pending_preview
+        if m.constraints_json:
+            if not seen_preview and "pending_preview" in m.constraints_json:
+                pending_preview = m.constraints_json["pending_preview"]
+                seen_preview = True
+            if not last_options and m.constraints_json.get("last_options"):
+                last_options = list(m.constraints_json["last_options"])
+            if seen_preview and last_options:
+                break
+    return history, pending_preview, last_options
 
 
 @router.get("/history")
@@ -108,7 +115,7 @@ async def chat_stream(
         raw_token = auth_service.create_mcp_token(db, user.id)
 
     sess = _get_or_create_session(db, user.id)
-    history, pending_preview = _load_session_context(db, sess.id)
+    history, pending_preview, last_options = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.view_cart(db, profile)
 
     # Persist user message immediately
@@ -150,6 +157,7 @@ async def chat_stream(
         "budget_cap": cart_snapshot.get("budget_cap"),
         "cart": cart_snapshot,
         "pending_preview": pending_preview,
+        "last_options": last_options,
         "tool_trace": [],
     }
 
@@ -169,6 +177,7 @@ async def chat_stream(
                         tool_trace=final_state.get("tool_trace") or None,
                         constraints_json={
                             "pending_preview": final_state.get("pending_preview"),
+                            "last_options": final_state.get("last_options") or [],
                             "session_allergens": final_state.get("session_allergens") or [],
                             "budget_cap": final_state.get("budget_cap"),
                             "hallucinated_entities": hallucinated_entities,

@@ -10,4 +10,7 @@ Short record of key engineering decisions and real failures found/fixed (for the
 - **Untrusted dataset text**: `data/restaurants.json` contains prompt-injection payloads in some `description` fields. Stored only in `description_raw` (in Phase 1) and never returned by any API, MCP tool, or LLM context.
 
 ## Failures Found & Fixed
-*(Updated as we build and run tests/evals.)*
+- **Disk full on `C:` during `pip install`**: Redirected `TEMP`/`TMP` to `E:\Twiggy\.tmp` and passed `--no-cache-dir` while installing into `backend/.venv`.
+- **`mcp==2.4.0` `StreamableHTTPSessionManager.run()` single-use constraint**: Entering FastAPI lifespan twice in the same test process raises `RuntimeError` because `MCPServer.session_manager.run()` can only execute once per instance. Fixed by only entering `TestClient` lifespan in `test_phase2_mcp.py` (REST-only tests in `test_phase2_orders.py` don't need the MCP session manager lifespan).
+- **Rate limiter behind Render proxy**: Switched `/api/eval/token` from `request.client.host` to the first IP in `X-Forwarded-For` (`get_client_ip`) so every caller gets its own 60/min bucket instead of sharing Render's proxy IP.
+

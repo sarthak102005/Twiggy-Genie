@@ -1,8 +1,12 @@
 """Thin REST API adapters over the Twiggy Genie service layer."""
 
+import asyncio
+import json
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import extract_raw_token, get_current_profile, get_current_user
@@ -11,14 +15,16 @@ from app.api.schemas import (
     EvalTokenRequest,
     EvalTokenResponse,
     LoginRequest,
+    PlaceOrderRequest,
+    PreviewOrderRequest,
     ProfileUpdateRequest,
     SignupRequest,
 )
-from app.core.constants import SESSION_COOKIE_NAME
+from app.core.constants import SESSION_COOKIE_NAME, OrderStatus
 from app.core.security import SlidingWindowRateLimiter
 from app.db.models import Profile, User
 from app.db.session import get_db
-from app.services import auth_service, cart_service, catalog_service
+from app.services import auth_service, cart_service, catalog_service, order_service
 
 router = APIRouter(prefix="/api")
 _eval_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60)
@@ -138,13 +144,23 @@ def issue_mcp_token(
     return {"token": token}
 
 
+def get_client_ip(request: Request) -> str:
+    """Extract the real client IP, honoring X-Forwarded-For behind Render's proxy."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first_ip = forwarded.split(",", 1)[0].strip()
+        if first_ip:
+            return first_ip
+    return request.client.host if request.client else "unknown"
+
+
 @router.post("/eval/token", response_model=EvalTokenResponse, tags=["eval"])
 def create_eval_token(
     payload: EvalTokenRequest,
     request: Request,
     db: Session = Depends(get_db),
 ) -> EvalTokenResponse:
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     if not _eval_limiter.allow(client_ip):
         raise HTTPException(status_code=429, detail="Rate limit exceeded (60/min/IP)")
     _, token = auth_service.create_eval_user_and_token(
@@ -225,4 +241,77 @@ def mutate_cart(
         replace_cart=payload.replace_cart,
         exclude_allergens=payload.exclude_allergens,
         budget_cap=payload.budget_cap,
+    )
+
+
+@router.post("/cart/preview", tags=["orders"])
+def preview_cart_order(
+    payload: PreviewOrderRequest | None = None,
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ack = payload.acknowledge_high_value if payload is not None else False
+    return order_service.preview_order(db, profile, acknowledge_high_value=ack)
+
+
+@router.get("/orders", tags=["orders"])
+def get_orders(
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return {"orders": order_service.list_orders(db, profile)}
+
+
+@router.post("/orders", tags=["orders"], status_code=201)
+def create_order(
+    payload: PlaceOrderRequest,
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return order_service.place_order(db, profile, confirmation_id=payload.confirmation_id)
+
+
+@router.get("/orders/{order_id}", tags=["orders"])
+def get_order_status(
+    order_id: str,
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return order_service.track_order(db, profile, order_id=order_id)
+
+
+@router.post("/orders/{order_id}/cancel", tags=["orders"])
+def cancel_user_order(
+    order_id: str,
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return order_service.cancel_order(db, profile, order_id=order_id)
+
+
+@router.get("/orders/{order_id}/events", tags=["orders"])
+async def stream_order_events(
+    order_id: str,
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Server-Sent Events stream for live simulated order status."""
+    initial = order_service.track_order(db, profile, order_id=order_id)
+
+    async def event_gen() -> AsyncGenerator[str, None]:
+        last_status = None
+        current = initial
+        for _ in range(300):
+            if current["status"] != last_status:
+                last_status = current["status"]
+                yield f"event: status\ndata: {json.dumps(current)}\n\n"
+            if current["status"] in {OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value}:
+                break
+            await asyncio.sleep(2.0)
+            current = order_service.track_order(db, profile, order_id=order_id)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

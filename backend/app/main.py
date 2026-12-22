@@ -2,7 +2,8 @@
 
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -12,6 +13,7 @@ from app.core.config import get_settings
 from app.core.errors import TwiggyError
 from app.core.logging import configure_logging, new_request_id, request_id_var
 from app.db.session import check_db_connection
+from app.mcp.server import create_mcp_asgi_app, mcp_server
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -19,10 +21,18 @@ logger = logging.getLogger(__name__)
 
 def create_app() -> FastAPI:
     """Build and configure the FastAPI application."""
+    mcp_app = create_mcp_asgi_app()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with mcp_server.session_manager.run():
+            yield
+
     app = FastAPI(
         title="Twiggy Genie",
         version="0.2.0",
         description="Order food from any AI assistant, over MCP.",
+        lifespan=lifespan,
     )
 
     @app.exception_handler(TwiggyError)
@@ -80,6 +90,7 @@ def create_app() -> FastAPI:
             )
 
     app.include_router(api_router)
+    app.mount("/mcp", mcp_app)
     return app
 
 

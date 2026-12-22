@@ -46,3 +46,11 @@ class AddToCartRequest(BaseModel):
     replace_cart: bool = False
     exclude_allergens: list[str] | None = None
     budget_cap: int | None = None
+
+
+class PreviewOrderRequest(BaseModel):
+    acknowledge_high_value: bool = False
+
+
+class PlaceOrderRequest(BaseModel):
+    confirmation_id: str

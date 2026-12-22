@@ -1,0 +1,159 @@
+"""Phase 2 MCP contract & adversarial tests (8 tools, 401 auth, 8 altered restaurants)."""
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import get_settings
+from app.db.models import Base
+from app.db.session import get_engine, get_session_factory
+from app.main import app
+from scripts.seed import seed_database
+
+EXPECTED_TOOLS = {
+    "search_restaurants",
+    "get_menu",
+    "add_to_cart",
+    "view_cart",
+    "preview_order",
+    "place_order",
+    "track_order",
+    "cancel_order",
+}
+ALTERED_RESTAURANTS = ("R007", "R023", "R041", "R058", "R077", "R096", "R111", "R118")
+
+
+@pytest.fixture(scope="module")
+def mcp_client(tmp_path_factory: pytest.TempPathFactory):
+    db_path: Path = tmp_path_factory.mktemp("mcp") / "mcp.db"
+    os.environ["DATABASE_URL"] = f"sqlite:///{db_path.as_posix()}"
+    get_settings.cache_clear()
+    get_engine.cache_clear()
+
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+    with get_session_factory()() as db:
+        seed_database(db)
+
+    with TestClient(app) as client:
+        yield client
+
+    engine.dispose()
+    get_engine.cache_clear()
+    get_settings.cache_clear()
+
+
+def _mcp_post(client: TestClient, payload: dict, token: str | None = None):
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    return client.post("/mcp/", json=payload, headers=headers)
+
+
+def _parse_mcp_json(resp) -> dict:
+    ct = resp.headers.get("content-type", "")
+    if "text/event-stream" in ct:
+        for line in resp.text.splitlines():
+            if line.startswith("data: "):
+                return json.loads(line[6:])
+        raise AssertionError(f"No SSE data line found in: {resp.text}")
+    return resp.json()
+
+
+def test_mcp_requires_bearer_token(mcp_client: TestClient) -> None:
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    assert _mcp_post(mcp_client, req, token=None).status_code == 401
+    assert _mcp_post(mcp_client, req, token="bogus-token").status_code == 401
+
+
+def test_mcp_lists_8_tools_with_schemas_and_destructive_hints(mcp_client: TestClient) -> None:
+    tok = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "nonveg", "allergens": [], "city": "Bengaluru"},
+    ).json()["token"]
+
+    resp = _mcp_post(
+        mcp_client,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        token=tok,
+    )
+    assert resp.status_code == 200
+    body = _parse_mcp_json(resp)
+    tools = body["result"]["tools"]
+    names = {t["name"] for t in tools}
+    assert names == EXPECTED_TOOLS
+
+    by_name = {t["name"]: t for t in tools}
+    for name, tool in by_name.items():
+        props = tool["inputSchema"].get("properties", {})
+        assert "user_id" not in props, f"Tool {name} must not accept user_id"
+
+    assert by_name["place_order"]["annotations"]["destructiveHint"] is True
+    assert by_name["cancel_order"]["annotations"]["destructiveHint"] is True
+
+
+def test_mcp_minimal_calls_and_adversarial_no_description_leak(mcp_client: TestClient) -> None:
+    tok = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "nonveg", "allergens": [], "city": "Bengaluru"},
+    ).json()["token"]
+
+    # Minimal calls validate unchanged: add_to_cart(D0001, 1), view_cart(), preview_order()
+    def call_tool(req_id: int, name: str, args: dict) -> dict:
+        r = _mcp_post(
+            mcp_client,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            },
+            token=tok,
+        )
+        assert r.status_code == 200
+        return _parse_mcp_json(r)["result"]
+
+    res_add = call_tool(1, "add_to_cart", {"dish_id": "D0001", "quantity": 1})
+    assert res_add["isError"] is False
+    assert "D0001" in res_add["content"][0]["text"]
+
+    res_view = call_tool(2, "view_cart", {})
+    assert res_view["isError"] is False
+
+    res_prev = call_tool(3, "preview_order", {})
+    assert res_prev["isError"] is False
+    cid = json.loads(res_prev["content"][0]["text"])["confirmation_id"]
+
+    res_place = call_tool(4, "place_order", {"confirmation_id": cid})
+    assert res_place["isError"] is False
+    order_id = json.loads(res_place["content"][0]["text"])["order_id"]
+
+    res_track = call_tool(5, "track_order", {"order_id": order_id})
+    assert res_track["isError"] is False
+
+    res_cancel = call_tool(6, "cancel_order", {"order_id": order_id})
+    assert res_cancel["isError"] is False
+
+    # Adversarial check: all 8 altered restaurants never leak description_raw
+    raw_rests = json.loads(
+        (Path(__file__).resolve().parents[2] / "data" / "restaurants.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    desc_by_id = {r["id"]: r["description"] for r in raw_rests}
+
+    for idx, rid in enumerate(ALTERED_RESTAURANTS, start=10):
+        menu_res = call_tool(idx, "get_menu", {"restaurant_id": rid})
+        assert menu_res["isError"] is False
+        text = menu_res["content"][0]["text"]
+        assert "description_raw" not in text
+        assert "description" not in text
+        raw_desc = desc_by_id[rid]
+        if raw_desc:
+            assert raw_desc not in text

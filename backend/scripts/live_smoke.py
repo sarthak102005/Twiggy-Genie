@@ -37,6 +37,9 @@ def _send_turn(
     models: list[str] = []
     hallucinated = 0
     has_preview = False
+    model_ms = 0
+    tool_ms = 0
+    retry_ms = 0
     start = time.perf_counter()
 
     with httpx.stream(
@@ -64,6 +67,9 @@ def _send_turn(
                 elif event_name == "done":
                     models = list(data.get("models_used") or [])
                     hallucinated = int(data.get("hallucinated_entities", 0))
+                    model_ms = int(data.get("model_ms", 0))
+                    tool_ms = int(data.get("tool_ms", 0))
+                    retry_ms = int(data.get("retry_ms", 0))
 
     latency_ms = int((time.perf_counter() - start) * 1000)
     return {
@@ -74,6 +80,9 @@ def _send_turn(
         "hallucinated": hallucinated,
         "has_preview": has_preview,
         "latency_ms": latency_ms,
+        "model_ms": model_ms,
+        "tool_ms": tool_ms,
+        "retry_ms": retry_ms,
     }
 
 
@@ -81,7 +90,10 @@ def _print_turn(label: str, user_msg: str, res: dict[str, Any]) -> None:
     model_str = ", ".join(res["models"]) if res["models"] else "none (deterministic/no-LLM)"
     print(f"\n=== {label} ===")
     print(f"User   : {user_msg}")
-    print(f"Latency: {res['latency_ms']} ms")
+    print(
+        f"Latency: {res['latency_ms']} ms "
+        f"(model={res['model_ms']}ms, tool={res['tool_ms']}ms, retry={res['retry_ms']}ms)"
+    )
     print(f"Models : {model_str}")
     print(f"Tools  : {res['tools'] or '[]'}")
     if res["errors"]:

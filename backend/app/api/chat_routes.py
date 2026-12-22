@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -46,7 +47,13 @@ def _get_or_create_session(db: Session, user_id: str) -> ChatSession:
 def _load_session_context(
     db: Session,
     session_id: str,
-) -> tuple[list[dict[str, str]], dict[str, Any] | None, list[dict[str, Any]]]:
+) -> tuple[
+    list[dict[str, str]],
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+    int | None,
+    list[str],
+]:
     msgs = db.scalars(
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id)
@@ -60,16 +67,24 @@ def _load_session_context(
     pending_preview: dict[str, Any] | None = None
     seen_preview = False
     last_options: list[dict[str, Any]] = []
+    budget_cap: int | None = None
+    seen_budget = False
+    session_allergens: list[str] = []
     for m in reversed(msgs):
-        if m.constraints_json:
-            if not seen_preview and "pending_preview" in m.constraints_json:
-                pending_preview = m.constraints_json["pending_preview"]
-                seen_preview = True
-            if not last_options and m.constraints_json.get("last_options"):
-                last_options = list(m.constraints_json["last_options"])
-            if seen_preview and last_options:
-                break
-    return history, pending_preview, last_options
+        cj = m.constraints_json or {}
+        if not cj:
+            continue
+        if not seen_preview and "pending_preview" in cj:
+            pending_preview = cj["pending_preview"]
+            seen_preview = True
+        if not last_options and cj.get("last_options"):
+            last_options = list(cj["last_options"])
+        if not seen_budget and "budget_cap" in cj:
+            budget_cap = cj["budget_cap"]
+            seen_budget = True
+        if not session_allergens and cj.get("session_allergens"):
+            session_allergens = list(cj["session_allergens"])
+    return history, pending_preview, last_options, budget_cap, session_allergens
 
 
 @router.get("/history")
@@ -115,7 +130,13 @@ async def chat_stream(
         raw_token = auth_service.create_mcp_token(db, user.id)
 
     sess = _get_or_create_session(db, user.id)
-    history, pending_preview, last_options = _load_session_context(db, sess.id)
+    (
+        history,
+        pending_preview,
+        last_options,
+        persisted_budget_cap,
+        persisted_allergens,
+    ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.view_cart(db, profile)
 
     # Persist user message immediately
@@ -131,10 +152,14 @@ async def chat_stream(
     )
     db.commit()
 
-    # Determine MCP base URL (use incoming origin in local/Render single-origin setup)
-    base_url = settings.app_base_url.rstrip("/")
-    if request.url.hostname in {"localhost", "127.0.0.1"}:
+    # Use loopback http://127.0.0.1:$PORT when deployed so internal MCP calls skip the public edge
+    port = os.environ.get("PORT")
+    if port:
+        base_url = f"http://127.0.0.1:{port}"
+    elif request.url.hostname in {"localhost", "127.0.0.1"}:
         base_url = f"{request.url.scheme}://{request.url.netloc}"
+    else:
+        base_url = settings.app_base_url.rstrip("/")
 
     mcp_client = MCPHttpClient(base_url=base_url, bearer_token=raw_token)
     queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
@@ -143,6 +168,13 @@ async def chat_stream(
         await queue.put((event, data))
 
     compiled = build_genie_graph(mcp_client=mcp_client, emit=emit)
+
+    effective_budget_cap = cart_snapshot.get("budget_cap")
+    if effective_budget_cap is None:
+        effective_budget_cap = persisted_budget_cap
+    effective_allergens = sorted(
+        set(cart_snapshot.get("excluded_allergens") or []) | set(persisted_allergens)
+    )
 
     initial_state: dict[str, Any] = {
         "user_text": user_text,
@@ -153,8 +185,8 @@ async def chat_stream(
         "profile_allergens": list(profile.allergens or []),
         "city": profile.city,
         "default_budget": profile.default_budget,
-        "session_allergens": list(cart_snapshot.get("excluded_allergens") or []),
-        "budget_cap": cart_snapshot.get("budget_cap"),
+        "session_allergens": effective_allergens,
+        "budget_cap": effective_budget_cap,
         "cart": cart_snapshot,
         "pending_preview": pending_preview,
         "last_options": last_options,
@@ -164,10 +196,16 @@ async def chat_stream(
     async def run_agent() -> None:
         hallucinated_entities = 0
         models_used: list[str] = []
+        model_ms = 0
+        tool_ms = 0
+        retry_ms = 0
         try:
             final_state = await compiled.ainvoke(initial_state)
             hallucinated_entities = int(final_state.get("hallucinated_entities", 0))
             models_used = list(final_state.get("models_used") or [])
+            model_ms = int(final_state.get("model_ms", 0))
+            tool_ms = int(final_state.get("tool_ms", 0))
+            retry_ms = int(final_state.get("retry_ms", 0))
             with get_session_factory()() as persist_db:
                 persist_db.add(
                     ChatMessage(
@@ -208,6 +246,9 @@ async def chat_stream(
                         "session_id": sess.id,
                         "hallucinated_entities": hallucinated_entities,
                         "models_used": models_used,
+                        "model_ms": model_ms,
+                        "tool_ms": tool_ms,
+                        "retry_ms": retry_ms,
                     },
                 )
             )

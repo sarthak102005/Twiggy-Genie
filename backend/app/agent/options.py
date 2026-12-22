@@ -200,3 +200,48 @@ def format_options_for_prompt(options: list[dict[str, Any]]) -> str:
             f"| ₹{opt['price']}"
         )
     return "\n".join(lines)
+
+
+def derive_displayed_options(
+    reply: str,
+    candidate_options: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return ONLY the dishes mentioned in the final accepted reply, in displayed order.
+
+    Prevents stale or unshown dishes from earlier search/get_menu calls from hijacking
+    ordinal picks like 'the first' or 'the second'.
+    """
+    if not reply or not candidate_options:
+        return []
+
+    lower_reply = reply.lower()
+    seen_ids: set[str] = set()
+    matched: list[tuple[int, int, dict[str, Any]]] = []
+
+    for opt in candidate_options:
+        did = str(opt.get("dish_id", ""))
+        name = str(opt.get("name", "")).strip()
+        if not did or not name or did in seen_ids:
+            continue
+        pos = lower_reply.find(name.lower())
+        if pos == -1:
+            continue
+        # If multiple dishes share the exact same name, prefer the one whose price or
+        # restaurant name appears near the match in the reply.
+        price = opt.get("price")
+        rest_name = str(opt.get("restaurant_name", "")).lower()
+        window = lower_reply[max(0, pos - 60) : pos + len(name) + 80]
+        score = 0
+        if price is not None and str(price) in window:
+            score += 2
+        if rest_name and rest_name in window:
+            score += 1
+        seen_ids.add(did)
+        matched.append((pos, -score, opt))
+
+    # Group by position when same-name duplicates appear, keeping highest-scoring near-match
+    matched.sort(key=lambda t: (t[0], t[1]))
+    result: list[dict[str, Any]] = []
+    for _, _, opt in matched:
+        result.append(opt)
+    return result

@@ -275,3 +275,93 @@ def test_no_llm_mode_handles_pick_confirm_and_cancel() -> None:
     )
     assert mcp.calls[0] == ("place_order", {"confirmation_id": "cid-1"})
     assert s3["pending_preview"] is None
+
+
+def test_last_options_matches_displayed_reply_order_after_search_and_two_get_menus() -> None:
+    """After search + 2 get_menu calls, 'first' and 'second' must match displayed items."""
+    from app.agent.options import derive_displayed_options
+
+    candidates = [
+        {
+            "dish_id": "D9001",
+            "name": "Paneer Butter Masala (Special)",
+            "restaurant_id": "R010",
+            "restaurant_name": "Royal House 10",
+            "price": 409,
+        },
+        {
+            "dish_id": "D9002",
+            "name": "Kadai Paneer",
+            "restaurant_id": "R011",
+            "restaurant_name": "Spice Hub 11",
+            "price": 272,
+        },
+        {
+            "dish_id": "D9003",
+            "name": "Aloo Paratha",
+            "restaurant_id": "R012",
+            "restaurant_name": "Dhaba 12",
+            "price": 272,
+        },
+    ]
+    reply = (
+        "Here are two great spicy veg dishes under ₹300:\n"
+        "1. **Kadai Paneer** at Spice Hub 11 — ₹272\n"
+        "2. **Aloo Paratha** at Dhaba 12 — ₹272\n"
+    )
+    displayed = derive_displayed_options(reply, candidates)
+    assert [d["dish_id"] for d in displayed] == ["D9002", "D9003"]
+    assert resolve_option_pick("the first", displayed)[0]["dish_id"] == "D9002"  # type: ignore[index]
+    assert resolve_option_pick("the second", displayed)[0]["dish_id"] == "D9003"  # type: ignore[index]
+
+
+def test_deterministic_pick_over_budget_cap_returns_over_budget_cap() -> None:
+    class _OverCapMCP:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def get_safe_tools_for_llm(self) -> list[dict[str, Any]]:
+            return []
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any]
+        ) -> tuple[bool, dict[str, Any]]:
+            self.calls.append((name, arguments))
+            return True, {
+                "code": "OVER_BUDGET_CAP",
+                "message": "Cart total ₹409 exceeds your budget cap of ₹300.",
+                "hint": "Choose a cheaper dish.",
+            }
+
+    mcp = _OverCapMCP()
+    graph = build_genie_graph(mcp_client=mcp)  # type: ignore[arg-type]
+    expensive = [
+        {
+            "dish_id": "D9001",
+            "name": "Paneer Butter Masala (Special)",
+            "restaurant_id": "R010",
+            "restaurant_name": "Royal House 10",
+            "price": 409,
+        }
+    ]
+    state = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "the first",
+                "confirm_pressed": False,
+                "history": [],
+                "diet": "veg",
+                "city": "Bengaluru",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "budget_cap": 300,
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "last_options": expensive,
+                "tool_trace": [],
+            }
+        )
+    )
+    assert mcp.calls == [("add_to_cart", {"dish_id": "D9001", "quantity": 1, "budget_cap": 300})]
+    assert "OVER_BUDGET_CAP" in state["final_reply"]
+    assert "300" in state["final_reply"]

@@ -13,6 +13,7 @@ Key invariants:
 
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, TypedDict
 
@@ -36,6 +37,7 @@ from app.agent.mcp_client import FORBIDDEN_LLM_TOOLS, MCPHttpClient
 from app.agent.options import (
     AmbiguousPick,
     allowed_dish_ids_from_state,
+    derive_displayed_options,
     extract_options_from_tool_result,
     format_options_for_prompt,
     is_cancel_command,
@@ -56,6 +58,7 @@ Rules:
 - Respect diet, allergens, and session budget cap.
 - Never invent restaurants, dishes, prices, ETAs, or dish_ids.
 - Ask 1 question if vague; else search, add, preview.
+- Do not call get_menu for a restaurant that search_restaurants already returned dishes for.
 - If not found, say so and offer tool alternatives only.
 - On preview_order, show items, total, ETA, and ask user to confirm.
 - Above ₹2,000, ask user to confirm the amount first.
@@ -86,8 +89,13 @@ class AgentState(TypedDict, total=False):
     cart: dict[str, Any]
     pending_preview: dict[str, Any] | None
     last_options: list[dict[str, Any]]
+    candidate_options: list[dict[str, Any]]
     picked_option: dict[str, Any] | None
     picked_qty: int
+    # Timing split (ms)
+    model_ms: int
+    tool_ms: int
+    retry_ms: int
     # Working LLM loop state
     messages: list[dict[str, Any]]
     pending_tool_calls: list[dict[str, Any]]
@@ -228,9 +236,14 @@ def build_genie_graph(
             "budget_cap": merged_budget,
             "min_spice": min_spice,
             "max_spice": max_spice,
+            "last_options": last_options,
+            "candidate_options": list(last_options),
             "hallucinated_entities": 0,
             "regen_attempted": False,
             "auto_alt_fetched": False,
+            "model_ms": 0,
+            "tool_ms": 0,
+            "retry_ms": 0,
             "messages": msgs,
             "pending_tool_calls": [],
             "model_calls": 0,
@@ -300,7 +313,11 @@ def build_genie_graph(
         )
 
         if is_err:
-            reply = f"Couldn't add {opt.get('name', dish_id)}: {cart_data.get('message', '')}"
+            code = cart_data.get("code", "ERROR")
+            reply = (
+                f"Couldn't add {opt.get('name', dish_id)} ({code}): "
+                f"{cart_data.get('message', '')}"
+            )
             await _emit("error", cart_data)
             await _emit("token", {"text": reply})
             return {"final_reply": reply, "tool_trace": trace}
@@ -382,11 +399,16 @@ def build_genie_graph(
             return {"final_reply": reply, "pending_tool_calls": [], "route": "done"}
 
         safe_tools = await mcp_client.get_safe_tools_for_llm()
+        t0 = time.perf_counter()
         resp = await router.complete(
             messages=state.get("messages") or [],
             tools=safe_tools,
             preferred_provider=state.get("preferred_provider"),
         )
+        call_ms = int((time.perf_counter() - t0) * 1000)
+        is_retry = bool(state.get("regen_attempted", False))
+        model_ms = int(state.get("model_ms", 0)) + (0 if is_retry else call_ms)
+        retry_ms = int(state.get("retry_ms", 0)) + (call_ms if is_retry else 0)
         if resp is None:
             reply = (
                 "AI models are temporarily unavailable right now (no-LLM mode). "
@@ -397,6 +419,8 @@ def build_genie_graph(
                 "final_reply": reply,
                 "pending_tool_calls": [],
                 "no_llm_mode": True,
+                "model_ms": model_ms,
+                "retry_ms": retry_ms,
                 "route": "done",
             }
 
@@ -426,6 +450,8 @@ def build_genie_graph(
             return {
                 "messages": msgs,
                 "model_calls": model_calls,
+                "model_ms": model_ms,
+                "retry_ms": retry_ms,
                 "preferred_provider": resp.provider,
                 "models_used": models_used,
                 "pending_tool_calls": [
@@ -465,6 +491,8 @@ def build_genie_graph(
                 return {
                     "messages": msgs,
                     "model_calls": model_calls,
+                    "model_ms": model_ms,
+                    "retry_ms": retry_ms,
                     "preferred_provider": resp.provider,
                     "pending_tool_calls": [],
                     "hallucinated_entities": hallucinated,
@@ -474,14 +502,23 @@ def build_genie_graph(
             # Still ungrounded after retry -> deterministic template built from tool results
             reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
+        # Derive last_options strictly from the dishes displayed in the FINAL accepted reply,
+        # in displayed order — NEVER from every earlier tool result.
+        candidates = list(state.get("candidate_options") or state.get("last_options") or [])
+        displayed = derive_displayed_options(reply, candidates)
+        final_last_options = displayed if displayed else list(state.get("last_options") or [])
+
         await _emit("token", {"text": reply})
         return {
             "messages": msgs,
             "model_calls": model_calls,
+            "model_ms": model_ms,
+            "retry_ms": retry_ms,
             "preferred_provider": resp.provider,
             "models_used": models_used,
             "pending_tool_calls": [],
             "hallucinated_entities": hallucinated,
+            "last_options": final_last_options,
             "final_reply": reply,
             "route": "done",
         }
@@ -539,12 +576,54 @@ def build_genie_graph(
                 args["exclude_allergens"] = sorted(set(existing_all) | set(session_allergens))
             if tc.name == "search_restaurants":
                 args["limit"] = min(int(args.get("limit") or 3), 3)
+                if budget_cap is not None:
+                    args["max_price"] = merge_budget_caps(args.get("max_price"), budget_cap)
                 if state.get("min_spice") is not None and args.get("min_spice") is None:
                     args["min_spice"] = state["min_spice"]
                 if state.get("max_spice") is not None and args.get("max_spice") is None:
                     args["max_spice"] = state["max_spice"]
             if tc.name == "add_to_cart" and budget_cap is not None:
                 args["budget_cap"] = merge_budget_caps(args.get("budget_cap"), budget_cap)
+
+            # Avoid redundant get_menu if search_restaurants already returned dishes for this id
+            if tc.name == "get_menu":
+                target_rid = str(args.get("restaurant_id", "")).strip()
+                cached_rest = None
+                for prev_entry in trace:
+                    if prev_entry.get("tool") == "search_restaurants" and not prev_entry.get(
+                        "is_error"
+                    ):
+                        for r in (prev_entry.get("result") or {}).get("restaurants") or []:
+                            if r.get("id") == target_rid and r.get("matching_dishes"):
+                                cached_rest = r
+                                break
+                    if cached_rest is not None:
+                        break
+                if cached_rest is not None:
+                    cached_payload = {
+                        "restaurant": {
+                            "id": cached_rest["id"],
+                            "name": cached_rest["name"],
+                            "subtitle": cached_rest.get("subtitle", ""),
+                            "city": cached_rest.get("city", ""),
+                            "cuisine": cached_rest.get("cuisine", ""),
+                            "rating": cached_rest.get("rating", 0),
+                            "open_hours": cached_rest.get("open_hours", ""),
+                            "is_open": cached_rest.get("is_open", True),
+                            "eta_minutes": cached_rest.get("eta_minutes", 0),
+                        },
+                        "dishes": list(cached_rest["matching_dishes"]),
+                        "hidden_count": 0,
+                        "cached_from_search": True,
+                    }
+                    msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": trim_tool_result(cached_payload),
+                        }
+                    )
+                    continue
 
             # Guard add_to_cart against model-invented dish_ids (e.g. "pav_bhaji_special")
             if tc.name == "add_to_cart":
@@ -587,7 +666,10 @@ def build_genie_graph(
 
             tool_calls_used += 1
             await _emit("tool_start", {"tool": tc.name, "arguments": args})
+            t_start = time.perf_counter()
             is_err, payload = await mcp_client.call_tool(tc.name, args)
+            tool_ms = int(state.get("tool_ms", 0)) + int((time.perf_counter() - t_start) * 1000)
+            state = {**state, "tool_ms": tool_ms}
             await _emit("tool_result", {"tool": tc.name, "is_error": is_err, "result": payload})
             trace.append(
                 {"tool": tc.name, "arguments": args, "is_error": is_err, "result": payload}
@@ -597,9 +679,15 @@ def build_genie_graph(
                 await _emit("error", {"tool": tc.name, **payload})
             else:
                 if tc.name in {"search_restaurants", "get_menu"}:
-                    extracted = extract_options_from_tool_result(tc.name, payload)
+                    extracted = extract_options_from_tool_result(tc.name, payload, max_options=50)
                     if extracted:
-                        state = {**state, "last_options": extracted}
+                        existing_cands = list(state.get("candidate_options") or [])
+                        known_ids = {o["dish_id"] for o in existing_cands}
+                        for o in extracted:
+                            if o["dish_id"] not in known_ids:
+                                existing_cands.append(o)
+                                known_ids.add(o["dish_id"])
+                        state = {**state, "candidate_options": existing_cands}
                 elif tc.name in {"add_to_cart", "view_cart"}:
                     cart = payload
                     await _emit("cart", payload)
@@ -667,8 +755,10 @@ def build_genie_graph(
             "messages": msgs,
             "tool_trace": trace,
             "tool_calls": tool_calls_used,
+            "tool_ms": int(state.get("tool_ms", 0)),
             "cart": cart,
             "pending_preview": pending_preview,
+            "candidate_options": list(state.get("candidate_options") or []),
             "last_options": list(state.get("last_options") or []),
             "pending_tool_calls": [],
             "auto_alt_fetched": bool(state.get("auto_alt_fetched", False)),

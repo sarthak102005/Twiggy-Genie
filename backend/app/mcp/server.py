@@ -96,7 +96,9 @@ mcp_server = MCPServer(
     name="search_restaurants",
     description=(
         "Search restaurants in the authenticated user's city with up to 3 safe matching dishes, "
-        "ETA, and open status. Caller's city, diet, and allergens are always enforced."
+        "ETA, and open status. Diet and allergens are enforced automatically from the user's "
+        "profile (do not pass 'Jain' or 'veg' as cuisine). Valid cuisines: Biryani, Chinese, "
+        "Desserts, Healthy, North Indian, Seafood, South Indian, Street Food."
     ),
     annotations=ToolAnnotations(read_only_hint=True),
     structured_output=True,

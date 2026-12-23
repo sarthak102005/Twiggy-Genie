@@ -12,7 +12,11 @@ FORBIDDEN_LLM_TOOLS: frozenset[str] = frozenset({"place_order"})
 
 # Shortened tool descriptions sent to LLMs to cut prompt tokens per call.
 _COMPACT_DESCRIPTIONS: dict[str, str] = {
-    "search_restaurants": "Search safe restaurants in user's city (returns max 3 dishes each).",
+    "search_restaurants": (
+        "Search safe restaurants in user's city (max 3 dishes each). Diet & allergens come "
+        "from profile; valid cuisines: Biryani, Chinese, Desserts, Healthy, North Indian, "
+        "Seafood, South Indian, Street Food."
+    ),
     "get_menu": "Get safe menu for restaurant_id.",
     "add_to_cart": "Add/set/remove dish in cart (exact dish_id only; set 0 removes).",
     "view_cart": "View current cart, total, ETA.",

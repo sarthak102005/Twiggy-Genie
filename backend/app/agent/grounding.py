@@ -269,6 +269,18 @@ _TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
 
 
+def is_junk_reply(reply: str) -> bool:
+    """Return True if a reply is empty, stray JSON/brackets, or lacks real words."""
+    text = (reply or "").strip()
+    if len(text) < 12:
+        return True
+    if text[0] in "{}[]":
+        return True
+    # Must contain at least two alphabetic words of length >= 2
+    words = re.findall(r"[A-Za-z]{2,}", text)
+    return len(words) < 2
+
+
 def strip_markdown_tables(reply: str, has_options: bool = False) -> str:
     """Remove raw markdown tables (pipes & separator rows) from a model reply."""
     lines = reply.splitlines()

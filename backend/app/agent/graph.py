@@ -32,6 +32,7 @@ from app.agent.entity_resolver import HardTerm, find_missing_hard_terms
 from app.agent.grounding import (
     build_grounded_template_reply,
     collect_allowed_facts,
+    is_junk_reply,
     strip_markdown_tables,
     validate_reply_grounding,
 )
@@ -156,10 +157,11 @@ def _describe_not_found(
 
 
 def _build_not_found_reply(label: str, alt_opts: list[dict[str, Any]]) -> str:
-    """Deterministic reply stating plainly what wasn't found plus real tool alternatives."""
+    """Deterministic reply stating plainly what wasn't found plus close alternatives only."""
     if not alt_opts:
         return (
-            f"I couldn't find {label}, and there are no other safe options available right now."
+            f"I couldn't find {label}, and there's nothing similar available right now. "
+            "Would you like to try a different cuisine or remove a filter?"
         )
     parts: list[str] = []
     seen: set[str] = set()
@@ -176,7 +178,7 @@ def _build_not_found_reply(label: str, alt_opts: list[dict[str, Any]]) -> str:
             break
     joined = ", ".join(parts)
     return (
-        f"I couldn't find {label}. Here are safe alternatives you can pick from: "
+        f"I couldn't find {label}. Here are close safe alternatives you can pick from: "
         f"{joined}. Which one would you like to add?"
     )
 
@@ -565,12 +567,16 @@ def build_genie_graph(
         if budget_cap is not None:
             base_alt["max_price"] = budget_cap
 
-        # First try a broader food term (e.g. "biryani" from "paneer biryani")
+        # First try a broader food term (e.g. "biryani" from "paneer biryani") or matching cuisine.
+        # Do NOT dump 3 unrelated generic dishes if nothing close exists.
         broader_term: str | None = None
         if first.get("kind") == "dish":
             parts = [p for p in str(first.get("value", "")).split() if len(p) >= 4]
             if len(parts) >= 2:
                 broader_term = parts[-1]
+        elif first.get("kind") == "cuisine":
+            # Same cuisine already has no safe match; skip unrelated generic fallback.
+            broader_term = None
 
         a_err = True
         a_payload: dict[str, Any] = {"restaurants": []}
@@ -591,24 +597,8 @@ def build_genie_graph(
                 }
             )
 
-        if a_err or not (a_payload.get("restaurants") or []):
-            await _emit("tool_start", {"tool": "search_restaurants", "arguments": base_alt})
-            a_err, a_payload = await mcp_client.call_tool("search_restaurants", base_alt)
-            await _emit(
-                "tool_result",
-                {"tool": "search_restaurants", "is_error": a_err, "result": a_payload},
-            )
-            trace.append(
-                {
-                    "tool": "search_restaurants",
-                    "arguments": base_alt,
-                    "is_error": a_err,
-                    "result": a_payload,
-                }
-            )
-
         alt_opts: list[dict[str, Any]] = []
-        if not a_err:
+        if not a_err and (a_payload.get("restaurants") or []):
             alt_opts = extract_options_from_tool_result(
                 "search_restaurants", a_payload, max_options=5
             )
@@ -760,10 +750,11 @@ def build_genie_graph(
             # Still ungrounded after retry -> deterministic template built from tool results
             reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
-        # Always strip markdown tables; keep last_options EXACTLY as emitted by
-        # structured search_restaurants results (never parsed from model text).
+        # Always strip markdown tables and junk replies (e.g. "]}", empty JSON, <2 real words).
         final_last_options = list(state.get("last_options") or [])
         reply = strip_markdown_tables(reply, has_options=bool(final_last_options))
+        if is_junk_reply(reply):
+            reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
         await _emit("token", {"text": reply})
         return {

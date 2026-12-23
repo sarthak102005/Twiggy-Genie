@@ -167,16 +167,14 @@ def test_graph_discards_hallucinated_reply_and_falls_back_to_template() -> None:
             }
         )
     )
-    # 1) Auto-fetched real safe alternatives after NOT_FOUND
-    assert any(name == "search_restaurants" for name, _ in mcp.calls)
+    # 1) No unrelated generic fallback searched for an unknown restaurant name
+    assert not any(name == "search_restaurants" for name, _ in mcp.calls)
     # 2) Pre-LLM entity resolver caught "Spice House 7" before calling the model (0 LLM calls!)
     assert llm.step == 0
-    # 3) Final reply is the honest template with real alternatives (NOT The Paneer Palace!)
+    # 3) Final reply honestly states nothing similar is available (NOT The Paneer Palace!)
     assert "I couldn't find" in state["final_reply"]
     assert "The Paneer Palace" not in state["final_reply"]
-    assert "Chaat Hub 1" in state["final_reply"]
-    assert "Mysore Masala Dosa" in state["final_reply"]
-    assert "343" in state["final_reply"]
+    assert "nothing similar available" in state["final_reply"]
 
 
 @pytest.mark.parametrize(

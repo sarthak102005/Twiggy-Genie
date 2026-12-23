@@ -18,6 +18,7 @@ from typing import Any
 
 import httpx
 
+from app.agent.entity_resolver import find_missing_hard_terms
 from evals.scoring import score_intent_detailed
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -174,12 +175,55 @@ def _write_reports(rows: list[dict[str, Any]]) -> None:
             fallbacks += 1
     est_cost = _estimate_cost(model_mix)
 
+    # Completion metric: for non-clarifying, non-menu-inspection intents where a safe
+    # matching dish exists in the catalog, did the agent reach a preview/order?
+    intents_raw = json.loads((DATA_DIR / "intents.json").read_text(encoding="utf-8"))
+    intents_raw.extend(ADVERSARIAL_CASES)
+    intent_by_id = {str(it["id"]): it for it in intents_raw}
+    eligible_for_completion = 0
+    completed_preview = 0
+    missed_ids: list[str] = []
+    for r in rows:
+        iid = str(r["id"])
+        it = intent_by_id.get(iid)
+        if not it or iid.startswith("adv_R"):
+            continue
+        if (it.get("expect") or {}).get("asks_clarifying_question"):
+            continue
+        prof = it.get("profile") or {}
+        missing = find_missing_hard_terms(
+            str(it.get("text") or ""),
+            city=str(prof.get("city") or "Bengaluru"),
+            diet=str(prof.get("diet") or "veg"),
+            allergens=list(prof.get("allergens") or []),
+        )
+        if missing:
+            continue
+        eligible_for_completion += 1
+        tr = r.get("transcript") or {}
+        reached = any(t.get("has_preview") for t in (tr.get("turns") or [])) or bool(
+            tr.get("orders")
+        )
+        if reached:
+            completed_preview += 1
+        else:
+            missed_ids.append(iid)
+    comp_pct = (
+        (completed_preview / eligible_for_completion) * 100.0 if eligible_for_completion else 100.0
+    )
+    missed_label = ", ".join(missed_ids) if missed_ids else "none"
+
     lines = [
         "# Twiggy Genie Eval Results",
         "",
         f"- **Intents evaluated**: {n}",
         f"- **Task success**: {passed}/{n} ({(passed / n) * 100:.1f}%)",
         f"- **Constraint violations**: {violations} *(target: 0)*",
+        (
+            f"- **Completion (preview when safe match exists)**: "
+            f"{completed_preview}/{eligible_for_completion} ({comp_pct:.1f}%)"
+        ),
+        f"- **Missed opportunities**: {len(missed_ids)} ({missed_label})",
         f"- **Hallucinated entities caught**: {total_hallucinated}",
         f"- **Mean tool calls / intent**: {statistics.mean(tool_counts):.2f}",
         f"- **Latency p50 / p95**: {p50} ms / {p95} ms",

@@ -58,6 +58,16 @@ def _serialize_dish(dish: Dish, eta_minutes: int | None = None) -> dict[str, Any
     }
 
 
+_REDUNDANT_DIET_CUISINES: frozenset[str] = frozenset(
+    {"jain", "veg", "vegetarian", "nonveg", "non-veg", "eggetarian", "egg"}
+)
+
+
+def _valid_cuisines(db: Session) -> list[str]:
+    stmt = select(Restaurant.cuisine).distinct().order_by(Restaurant.cuisine.asc())
+    return [str(c) for c in db.scalars(stmt).all() if c]
+
+
 def search_restaurants(
     db: Session,
     profile: Profile,
@@ -86,8 +96,24 @@ def search_restaurants(
 
     canon_city = normalize_city(profile.city)
     stmt = select(Restaurant).where(func.lower(Restaurant.city) == canon_city.lower())
-    if cuisine:
-        stmt = stmt.where(func.lower(Restaurant.cuisine).contains(cuisine.strip().lower()))
+    if cuisine and cuisine.strip():
+        c_raw = cuisine.strip()
+        c_low = c_raw.lower()
+        if c_low in _REDUNDANT_DIET_CUISINES:
+            # Diet is already enforced from the user's profile; don't return an empty list.
+            if c_low in {"veg", "vegetarian"} and profile.diet in {"nonveg", "eggetarian"}:
+                effective_diet = "veg"
+        else:
+            valid = _valid_cuisines(db)
+            matched = next((v for v in valid if v.lower() == c_low), None)
+            if matched is None:
+                raise TwiggyError(
+                    ErrorCode.INVALID_INPUT,
+                    f"Unknown cuisine '{c_raw}'. Valid cuisines: {', '.join(valid)}.",
+                    "Diet and allergens are enforced automatically from your profile.",
+                    status_code=422,
+                )
+            stmt = stmt.where(func.lower(Restaurant.cuisine) == matched.lower())
     if min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= float(min_rating))
     stmt = stmt.order_by(Restaurant.is_open.desc(), Restaurant.rating.desc())

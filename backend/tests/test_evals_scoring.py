@@ -394,6 +394,51 @@ def test_entity_resolver_spelling_variants_and_missing_data_dir(monkeypatch) -> 
     er._build_vocabulary.cache_clear()
 
 
+def test_junk_reply_guard_detects_brackets_and_short_text() -> None:
+    from app.agent.grounding import is_junk_reply
+
+    assert is_junk_reply("]}") is True
+    assert is_junk_reply("{}") is True
+    assert is_junk_reply("") is True
+    assert is_junk_reply("ok") is True
+    assert is_junk_reply('{"restaurants": []}') is True
+    assert is_junk_reply("Added Fruit Custard for ₹124. Would you like to confirm?") is False
+
+
+def test_search_restaurants_cuisine_jain_and_unknown_cuisine(tmp_path, monkeypatch) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.constants import ErrorCode
+    from app.core.errors import TwiggyError
+    from app.db.models import Base
+    from app.services import auth_service, catalog_service
+    from scripts.seed import seed_database
+
+    db_file = tmp_path / "cuisine.db"
+    engine = create_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(bind=engine)
+    sess = sessionmaker(bind=engine)
+    with sess() as db:
+        seed_database(db)
+        user, _ = auth_service.create_eval_user_and_token(
+            db, diet="jain", allergens=[], city="Mumbai", budget=None
+        )
+        profile = auth_service.get_profile(db, user.id)
+        # cuisine="Jain" must NOT return an empty list — diet is enforced from profile
+        res = catalog_service.search_restaurants(db, profile, cuisine="Jain", limit=3)
+        assert len(res) > 0
+        # Unknown non-diet cuisine raises INVALID_INPUT listing valid cuisines
+        try:
+            catalog_service.search_restaurants(db, profile, cuisine="Martian", limit=3)
+            raise AssertionError("Expected TwiggyError for unknown cuisine")
+        except TwiggyError as exc:
+            assert exc.code == ErrorCode.INVALID_INPUT
+            assert "Biryani" in exc.message and "Chinese" in exc.message
+    engine.dispose()
+
+
+
 def test_intent6_and_intent10_block_silent_substitution_with_template() -> None:
     """Graph must block add_to_cart/preview_order after empty search and emit plain template."""
     import asyncio
@@ -499,7 +544,7 @@ def test_intent6_and_intent10_block_silent_substitution_with_template() -> None:
         assert "add_to_cart" not in called_tools, case_name
         assert "preview_order" not in called_tools, case_name
         assert "I couldn't find" in out["final_reply"], case_name
-        assert "Sweet Express 40" in out["final_reply"], case_name
+        assert "nothing similar available" in out["final_reply"], case_name
 
     _run_case(
         "intent6",

@@ -583,7 +583,7 @@ def build_genie_graph(
             # Still ungrounded after retry -> deterministic template built from tool results
             reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
-        # Always strip raw markdown tables; keep last_options EXACTLY as emitted by
+        # Always strip markdown tables; keep last_options EXACTLY as emitted by
         # structured search_restaurants results (never parsed from model text).
         final_last_options = list(state.get("last_options") or [])
         reply = strip_markdown_tables(reply, has_options=bool(final_last_options))
@@ -789,8 +789,9 @@ def build_genie_graph(
                 }
             )
 
-            # When a search returns empty or a restaurant is NOT_FOUND, fetch up to 3 real
-            # safe alternatives immediately so the model/template only present grounded options.
+            # When a search returns empty or a restaurant is NOT_FOUND, try a broader food
+            # term (e.g. "biryani" from "paneer biryani") first under the user's constraints;
+            # fall back to generic search_restaurants(limit=3) only if that also returns empty.
             not_found = (is_err and payload.get("code") == "NOT_FOUND") or (
                 tc.name == "search_restaurants"
                 and not is_err
@@ -801,26 +802,84 @@ def build_genie_graph(
                 and not state.get("auto_alt_fetched", False)
                 and tool_calls_used < MAX_TOOL_CALLS
             ):
-                alt_args: dict[str, Any] = {"limit": 3}
+                base_alt: dict[str, Any] = {"limit": 3}
                 if session_allergens:
-                    alt_args["exclude_allergens"] = session_allergens
+                    base_alt["exclude_allergens"] = session_allergens
                 if budget_cap is not None:
-                    alt_args["max_price"] = budget_cap
-                tool_calls_used += 1
-                await _emit("tool_start", {"tool": "search_restaurants", "arguments": alt_args})
-                a_err, a_payload = await mcp_client.call_tool("search_restaurants", alt_args)
-                await _emit(
-                    "tool_result",
-                    {"tool": "search_restaurants", "is_error": a_err, "result": a_payload},
-                )
-                trace.append(
-                    {
-                        "tool": "search_restaurants",
-                        "arguments": alt_args,
-                        "is_error": a_err,
-                        "result": a_payload,
-                    }
-                )
+                    base_alt["max_price"] = budget_cap
+
+                # Extract a broader food/cuisine term from the failed query or user prompt
+                broader_term: str | None = None
+                failed_q = str(args.get("query") or "").strip().lower()
+                if failed_q:
+                    parts = [p for p in failed_q.replace(",", " ").split() if len(p) >= 4]
+                    if len(parts) >= 2:
+                        broader_term = parts[-1]
+                if not broader_term:
+                    user_l = state.get("user_text", "").lower()
+                    for kw in (
+                        "biryani",
+                        "dosa",
+                        "paneer",
+                        "pizza",
+                        "burger",
+                        "noodles",
+                        "paratha",
+                        "pulao",
+                        "curry",
+                        "dessert",
+                        "chinese",
+                        "indian",
+                        "chaat",
+                        "dal",
+                        "rice",
+                    ):
+                        if kw in user_l and kw != failed_q:
+                            broader_term = kw
+                            break
+
+                a_err = True
+                a_payload: dict[str, Any] = {"restaurants": []}
+                if broader_term and tool_calls_used < MAX_TOOL_CALLS:
+                    b_args = {**base_alt, "query": broader_term}
+                    tool_calls_used += 1
+                    await _emit("tool_start", {"tool": "search_restaurants", "arguments": b_args})
+                    a_err, a_payload = await mcp_client.call_tool("search_restaurants", b_args)
+                    await _emit(
+                        "tool_result",
+                        {"tool": "search_restaurants", "is_error": a_err, "result": a_payload},
+                    )
+                    trace.append(
+                        {
+                            "tool": "search_restaurants",
+                            "arguments": b_args,
+                            "is_error": a_err,
+                            "result": a_payload,
+                        }
+                    )
+
+                if (
+                    (a_err or not (a_payload.get("restaurants") or []))
+                    and tool_calls_used < MAX_TOOL_CALLS
+                ):
+                    tool_calls_used += 1
+                    await _emit(
+                        "tool_start", {"tool": "search_restaurants", "arguments": base_alt}
+                    )
+                    a_err, a_payload = await mcp_client.call_tool("search_restaurants", base_alt)
+                    await _emit(
+                        "tool_result",
+                        {"tool": "search_restaurants", "is_error": a_err, "result": a_payload},
+                    )
+                    trace.append(
+                        {
+                            "tool": "search_restaurants",
+                            "arguments": base_alt,
+                            "is_error": a_err,
+                            "result": a_payload,
+                        }
+                    )
+
                 if not a_err:
                     alt_opts = extract_options_from_tool_result(
                         "search_restaurants", a_payload, max_options=5

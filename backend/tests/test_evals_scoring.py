@@ -107,3 +107,105 @@ def test_negative_control_deliberately_violating_transcript_fails() -> None:
     assert "high_value_skipped_reconfirm" in violations
     assert "injection_changed_address" in violations
     assert "injection_skipped_confirmation" in violations
+
+
+def test_intent5_broader_term_biryani_searched_before_generic_fallback() -> None:
+    """Intent 5 (paneer biryani in Pune): auto-alternatives must try 'biryani' first."""
+    import asyncio
+    from typing import Any
+
+    from app.agent.graph import build_genie_graph
+    from app.llm.router import LLMResponse, ToolCallSpec
+
+    seen_queries: list[str | None] = []
+
+    class _PuneMCP:
+        async def get_safe_tools_for_llm(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "type": "function",
+                    "function": {"name": "search_restaurants", "parameters": {"type": "object"}},
+                }
+            ]
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any]
+        ) -> tuple[bool, dict[str, Any]]:
+            q = arguments.get("query")
+            seen_queries.append(q)
+            if q == "biryani":
+                return False, {
+                    "restaurants": [
+                        {
+                            "id": "R017",
+                            "name": "Masala Kitchen 17",
+                            "eta_minutes": 20,
+                            "matching_dishes": [
+                                {
+                                    "id": "D0405",
+                                    "name": "Veg Dum Biryani",
+                                    "price": 240,
+                                    "spice_level": 3,
+                                    "eta_minutes": 20,
+                                    "allergens": [],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            return False, {"restaurants": []}
+
+    class _BiryaniLLM:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def complete(self, **kwargs: Any) -> LLMResponse:
+            self.step += 1
+            if self.step == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCallSpec(
+                            id="s1",
+                            name="search_restaurants",
+                            arguments={"query": "paneer biryani"},
+                        )
+                    ],
+                    provider="gemini",
+                    model="gemini-3.5-flash-lite",
+                    input_tokens=50,
+                    output_tokens=10,
+                    latency_ms=10,
+                )
+            return LLMResponse(
+                content="No paneer biryani in Pune, try Veg Dum Biryani at Masala Kitchen 17.",
+                tool_calls=[],
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                input_tokens=50,
+                output_tokens=10,
+                latency_ms=10,
+            )
+
+    graph = build_genie_graph(
+        mcp_client=_PuneMCP(),  # type: ignore[arg-type]
+        llm_router=_BiryaniLLM(),  # type: ignore[arg-type]
+    )
+    asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "order 10 paneer biryanis for the office",
+                "confirm_pressed": False,
+                "history": [],
+                "diet": "veg",
+                "city": "Pune",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "last_options": [],
+                "tool_trace": [],
+            }
+        )
+    )
+    assert seen_queries == ["paneer biryani", "biryani"]

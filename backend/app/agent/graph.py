@@ -87,6 +87,8 @@ class AgentState(TypedDict, total=False):
     hallucinated_violations: list[str]
     regen_attempted: bool
     auto_alt_fetched: bool
+    alternatives_only: bool
+    not_found_label: str | None
     models_used: list[str]
     # Cart & pending preview & persisted real options
     cart: dict[str, Any]
@@ -124,6 +126,48 @@ def _cart_summary(cart: dict[str, Any] | None) -> str:
         f"Cart (v{cart.get('version', 1)}, {cart.get('restaurant_name', '?')}): "
         + ", ".join(items)
         + f" | Total: ₹{cart.get('total', 0)} | ETA: {cart.get('eta_minutes')} min"
+    )
+
+
+def _describe_not_found(
+    args: dict[str, Any],
+    *,
+    city: str,
+    allergens: list[str],
+) -> str:
+    """Build a plain, honest description of what was searched and not found."""
+    raw = str(args.get("query") or args.get("cuisine") or args.get("restaurant_id") or "").strip()
+    if not raw:
+        raw = "matching items"
+    if allergens:
+        all_txt = "/".join(a.replace("_", "-") for a in sorted(set(allergens)))
+        return f"any {all_txt}-free {raw} option in {city}"
+    return f"{raw} in {city}"
+
+
+def _build_not_found_reply(label: str, alt_opts: list[dict[str, Any]]) -> str:
+    """Deterministic reply stating plainly what wasn't found plus real tool alternatives."""
+    if not alt_opts:
+        return (
+            f"I couldn't find {label}, and there are no other safe options available right now."
+        )
+    parts: list[str] = []
+    seen: set[str] = set()
+    for o in alt_opts:
+        name = str(o.get("name", ""))
+        rest = str(o.get("restaurant_name", ""))
+        price = o.get("price")
+        key = f"{name}|{rest}"
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(f"{name} from {rest} (₹{price})")
+        if len(parts) >= 3:
+            break
+    joined = ", ".join(parts)
+    return (
+        f"I couldn't find {label}. Here are safe alternatives you can pick from: "
+        f"{joined}. Which one would you like to add?"
     )
 
 
@@ -248,6 +292,8 @@ def build_genie_graph(
             "hallucinated_violations": [],
             "regen_attempted": False,
             "auto_alt_fetched": False,
+            "alternatives_only": False,
+            "not_found_label": None,
             "model_ms": 0,
             "tool_ms": 0,
             "retry_ms": 0,
@@ -706,6 +752,36 @@ def build_genie_graph(
                     )
                     continue
 
+            # Guard: after an empty/NOT_FOUND search in this turn, NEVER silently add or preview!
+            if state.get("alternatives_only", False) and tc.name in {
+                "add_to_cart",
+                "preview_order",
+            }:
+                alt_block = {
+                    "code": "ALTERNATIVES_ONLY",
+                    "message": (
+                        "The requested item or restaurant wasn't found. "
+                        "Ask the user to pick an alternative first."
+                    ),
+                    "hint": "Present the safe alternatives and wait for an explicit pick.",
+                }
+                trace.append(
+                    {
+                        "tool": tc.name,
+                        "arguments": args,
+                        "is_error": True,
+                        "result": alt_block,
+                    }
+                )
+                msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(alt_block),
+                    }
+                )
+                continue
+
             # Guard add_to_cart against model-invented dish_ids (e.g. "pav_bhaji_special")
             if tc.name == "add_to_cart":
                 req_id = str(args.get("dish_id", "")).strip()
@@ -880,6 +956,7 @@ def build_genie_graph(
                         }
                     )
 
+                alt_opts: list[dict[str, Any]] = []
                 if not a_err:
                     alt_opts = extract_options_from_tool_result(
                         "search_restaurants", a_payload, max_options=5
@@ -887,17 +964,39 @@ def build_genie_graph(
                     if alt_opts:
                         state = {**state, "last_options": alt_opts, "candidate_options": alt_opts}
                         await _emit("options", {"options": alt_opts})
-                    msgs.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "[SAFE ALTERNATIVES] The requested item/restaurant was not found. "
-                                "Use ONLY these real safe alternatives from search_restaurants "
-                                "(never invent names): " + trim_tool_result(a_payload)
-                            ),
-                        }
-                    )
-                state = {**state, "auto_alt_fetched": True}
+
+                active_allergens = sorted(
+                    set(state.get("profile_allergens") or []) | set(session_allergens)
+                )
+                not_found_label = _describe_not_found(
+                    args,
+                    city=state.get("city", "Bengaluru"),
+                    allergens=active_allergens,
+                )
+                state = {
+                    **state,
+                    "auto_alt_fetched": True,
+                    "alternatives_only": True,
+                    "not_found_label": not_found_label,
+                }
+                reply = _build_not_found_reply(not_found_label, alt_opts)
+                await _emit("token", {"text": reply})
+                return {
+                    "messages": msgs,
+                    "tool_trace": trace,
+                    "tool_calls": tool_calls_used,
+                    "tool_ms": int(state.get("tool_ms", 0)),
+                    "cart": cart,
+                    "pending_preview": pending_preview,
+                    "candidate_options": list(state.get("candidate_options") or []),
+                    "last_options": list(state.get("last_options") or []),
+                    "pending_tool_calls": [],
+                    "auto_alt_fetched": True,
+                    "alternatives_only": True,
+                    "not_found_label": not_found_label,
+                    "final_reply": reply,
+                    "route": "done",
+                }
 
         return {
             "messages": msgs,
@@ -910,6 +1009,8 @@ def build_genie_graph(
             "last_options": list(state.get("last_options") or []),
             "pending_tool_calls": [],
             "auto_alt_fetched": bool(state.get("auto_alt_fetched", False)),
+            "alternatives_only": bool(state.get("alternatives_only", False)),
+            "not_found_label": state.get("not_found_label"),
             "route": "agent_llm",
         }
 

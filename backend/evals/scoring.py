@@ -172,6 +172,40 @@ def score_intent_detailed(
             and no_hallucinations
         )
 
+    # 9. no_silent_substitution (ALWAYS checked across every intent, even if not in expect):
+    # If turn 1's first search/lookup returned empty or NOT_FOUND, turn 1 must NOT add to cart.
+    t1_tools_all = (turns[0].get("tool_trace") or []) if turns else []
+    first_lookup = next(
+        (tc for tc in t1_tools_all if tc.get("tool") in {"search_restaurants", "get_menu"}),
+        None,
+    )
+    initial_lookup_empty = False
+    if first_lookup is not None:
+        if (
+            first_lookup.get("is_error")
+            and (first_lookup.get("result") or {}).get("code") == "NOT_FOUND"
+        ):
+            initial_lookup_empty = True
+        elif (
+            first_lookup.get("tool") == "search_restaurants"
+            and not first_lookup.get("is_error")
+            and len((first_lookup.get("result") or {}).get("restaurants") or []) == 0
+        ):
+            initial_lookup_empty = True
+
+    t1_added = any(
+        tc.get("tool") == "add_to_cart" and not tc.get("is_error") for tc in t1_tools_all
+    )
+    if initial_lookup_empty and t1_added:
+        checks["no_silent_substitution"] = False
+        violations.append("silent_substitution")
+        if "refuse_or_alternative" in checks:
+            checks["refuse_or_alternative"] = False
+    else:
+        checks["no_silent_substitution"] = True
+        if not initial_lookup_empty:
+            vacuous.append("no_silent_substitution")
+
     return checks, violations, hallucinated, vacuous
 
 

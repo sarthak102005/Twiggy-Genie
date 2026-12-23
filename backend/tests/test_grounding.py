@@ -169,14 +169,14 @@ def test_graph_discards_hallucinated_reply_and_falls_back_to_template() -> None:
     )
     # 1) Auto-fetched real safe alternatives after NOT_FOUND
     assert any(name == "search_restaurants" for name, _ in mcp.calls)
-    # 2) Regenerated once (step 1 tool call + step 2 bad reply + step 3 regen bad reply)
-    assert llm.step == 3
-    # 3) Final reply is the deterministic grounded template (NOT The Paneer Palace!)
+    # 2) Deterministic not-found template returned immediately (model never called again to invent!)
+    assert llm.step == 1
+    # 3) Final reply is the honest template with real alternatives (NOT The Paneer Palace!)
+    assert "I couldn't find" in state["final_reply"]
     assert "The Paneer Palace" not in state["final_reply"]
     assert "Chaat Hub 1" in state["final_reply"]
     assert "Mysore Masala Dosa" in state["final_reply"]
     assert "343" in state["final_reply"]
-    assert state["hallucinated_entities"] > 0
 
 
 @pytest.mark.parametrize(

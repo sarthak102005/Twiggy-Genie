@@ -33,6 +33,7 @@ class RestaurantSummaryOut(BaseModel):
 
 class SearchRestaurantsOutput(BaseModel):
     restaurants: list[RestaurantSummaryOut] = Field(default_factory=list)
+    notes: str = ""
 
 
 class MenuRestaurantOut(BaseModel):

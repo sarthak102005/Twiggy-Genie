@@ -97,8 +97,9 @@ mcp_server = MCPServer(
     description=(
         "Search restaurants in the authenticated user's city with up to 3 safe matching dishes, "
         "ETA, and open status. Diet and allergens are enforced automatically from the user's "
-        "profile (do not pass 'Jain' or 'veg' as cuisine). Valid cuisines: Biryani, Chinese, "
-        "Desserts, Healthy, North Indian, Seafood, South Indian, Street Food."
+        "profile (do not pass 'Jain' or 'veg' as cuisine). Unknown non-diet cuisines return an "
+        "empty restaurants list with a notes field listing the 8 valid cuisines: Biryani, "
+        "Chinese, Desserts, Healthy, North Indian, Seafood, South Indian, Street Food."
     ),
     annotations=ToolAnnotations(read_only_hint=True),
     structured_output=True,
@@ -119,7 +120,7 @@ def tool_search_restaurants(
     try:
         with get_session_factory()() as db:
             profile = auth_service.get_profile(db, uid)
-            results = catalog_service.search_restaurants(
+            results, notes = catalog_service.search_restaurants_with_notes(
                 db,
                 profile,
                 query=query,
@@ -133,7 +134,9 @@ def tool_search_restaurants(
                 exclude_allergens=_allergen_strings(exclude_allergens),
                 limit=limit,
             )
-            return SearchRestaurantsOutput.model_validate({"restaurants": results})
+            return SearchRestaurantsOutput.model_validate(
+                {"restaurants": results, "notes": notes}
+            )
     except TwiggyError as exc:
         return _err(exc)  # type: ignore[return-value]
 

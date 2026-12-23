@@ -68,7 +68,7 @@ def _valid_cuisines(db: Session) -> list[str]:
     return [str(c) for c in db.scalars(stmt).all() if c]
 
 
-def search_restaurants(
+def search_restaurants_with_notes(
     db: Session,
     profile: Profile,
     *,
@@ -82,10 +82,12 @@ def search_restaurants(
     max_spice: int | None = None,
     exclude_allergens: list[str] | None = None,
     limit: int = 10,
-) -> list[dict[str, Any]]:
-    """Search restaurants in the caller's city with safe matching dishes (max 3 per restaurant).
+) -> tuple[list[dict[str, Any]], str]:
+    """Search restaurants in the caller's city, returning (results, notes).
 
-    Never returns description_raw; UI uses the synthetic subtitle '{cuisine} in {city}'.
+    For an unknown non-diet cuisine, returns ([], notes) listing the 8 valid cuisines
+    instead of raising an error. Diet words ('Jain', 'veg', etc.) are handled using
+    the caller's profile diet. Never returns description_raw.
     """
     forbidden = merge_allergens(profile.allergens or [], exclude_allergens)
     user_lat, user_lng = get_user_coordinates(db, profile)
@@ -96,23 +98,22 @@ def search_restaurants(
 
     canon_city = normalize_city(profile.city)
     stmt = select(Restaurant).where(func.lower(Restaurant.city) == canon_city.lower())
+    notes = ""
     if cuisine and cuisine.strip():
         c_raw = cuisine.strip()
         c_low = c_raw.lower()
         if c_low in _REDUNDANT_DIET_CUISINES:
-            # Diet is already enforced from the user's profile; don't return an empty list.
             if c_low in {"veg", "vegetarian"} and profile.diet in {"nonveg", "eggetarian"}:
                 effective_diet = "veg"
         else:
             valid = _valid_cuisines(db)
             matched = next((v for v in valid if v.lower() == c_low), None)
             if matched is None:
-                raise TwiggyError(
-                    ErrorCode.INVALID_INPUT,
-                    f"Unknown cuisine '{c_raw}'. Valid cuisines: {', '.join(valid)}.",
-                    "Diet and allergens are enforced automatically from your profile.",
-                    status_code=422,
+                notes = (
+                    f"Cuisine '{c_raw}' isn't in the catalog. "
+                    f"Valid cuisines: {', '.join(valid)}."
                 )
+                return [], notes
             stmt = stmt.where(func.lower(Restaurant.cuisine) == matched.lower())
     if min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= float(min_rating))
@@ -120,7 +121,7 @@ def search_restaurants(
 
     restaurants = db.scalars(stmt).all()
     if not restaurants:
-        return []
+        return [], notes
 
     rest_ids = [r.id for r in restaurants]
     all_dishes = db.scalars(select(Dish).where(Dish.restaurant_id.in_(rest_ids))).all()
@@ -189,6 +190,39 @@ def search_restaurants(
         if len(results) >= bounded_limit:
             break
 
+    return results, notes
+
+
+def search_restaurants(
+    db: Session,
+    profile: Profile,
+    *,
+    query: str | None = None,
+    cuisine: str | None = None,
+    veg_only: bool = False,
+    max_price: int | None = None,
+    min_rating: float | None = None,
+    max_eta_min: int | None = None,
+    min_spice: int | None = None,
+    max_spice: int | None = None,
+    exclude_allergens: list[str] | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Backwards-compatible wrapper returning only the list of matching restaurants."""
+    results, _ = search_restaurants_with_notes(
+        db,
+        profile,
+        query=query,
+        cuisine=cuisine,
+        veg_only=veg_only,
+        max_price=max_price,
+        min_rating=min_rating,
+        max_eta_min=max_eta_min,
+        min_spice=min_spice,
+        max_spice=max_spice,
+        exclude_allergens=exclude_allergens,
+        limit=limit,
+    )
     return results
 
 

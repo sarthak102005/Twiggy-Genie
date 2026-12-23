@@ -409,8 +409,6 @@ def test_search_restaurants_cuisine_jain_and_unknown_cuisine(tmp_path, monkeypat
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from app.core.constants import ErrorCode
-    from app.core.errors import TwiggyError
     from app.db.models import Base
     from app.services import auth_service, catalog_service
     from scripts.seed import seed_database
@@ -428,13 +426,12 @@ def test_search_restaurants_cuisine_jain_and_unknown_cuisine(tmp_path, monkeypat
         # cuisine="Jain" must NOT return an empty list — diet is enforced from profile
         res = catalog_service.search_restaurants(db, profile, cuisine="Jain", limit=3)
         assert len(res) > 0
-        # Unknown non-diet cuisine raises INVALID_INPUT listing valid cuisines
-        try:
-            catalog_service.search_restaurants(db, profile, cuisine="Martian", limit=3)
-            raise AssertionError("Expected TwiggyError for unknown cuisine")
-        except TwiggyError as exc:
-            assert exc.code == ErrorCode.INVALID_INPUT
-            assert "Biryani" in exc.message and "Chinese" in exc.message
+        # Unknown non-diet cuisine returns empty list + notes listing valid cuisines (no error)
+        unk_res, notes = catalog_service.search_restaurants_with_notes(
+            db, profile, cuisine="Martian", limit=3
+        )
+        assert unk_res == []
+        assert "Biryani" in notes and "Chinese" in notes and "Street Food" in notes
     engine.dispose()
 
 

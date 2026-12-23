@@ -14,8 +14,8 @@ FORBIDDEN_LLM_TOOLS: frozenset[str] = frozenset({"place_order"})
 _COMPACT_DESCRIPTIONS: dict[str, str] = {
     "search_restaurants": (
         "Search safe restaurants in user's city (max 3 dishes each). Diet & allergens come "
-        "from profile; valid cuisines: Biryani, Chinese, Desserts, Healthy, North Indian, "
-        "Seafood, South Indian, Street Food."
+        "from profile. Unknown cuisines return empty list + notes listing valid cuisines: "
+        "Biryani, Chinese, Desserts, Healthy, North Indian, Seafood, South Indian, Street Food."
     ),
     "get_menu": "Get safe menu for restaurant_id.",
     "add_to_cart": "Add/set/remove dish in cart (exact dish_id only; set 0 removes).",

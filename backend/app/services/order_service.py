@@ -23,14 +23,16 @@ from app.services.policy import (
     merge_allergens,
 )
 
-# Elapsed minutes (before SIM_SPEED scaling) at which each stage begins.
-STAGE_THRESHOLDS_MIN: tuple[tuple[OrderStatus, float], ...] = (
+# Stage thresholds as fractions of the order's own ETA (before SIM_SPEED scaling).
+# Guarantees an order is NEVER DELIVERED before 100% of its placement ETA.
+STAGE_FRACTIONS: tuple[tuple[OrderStatus, float], ...] = (
     (OrderStatus.PLACED, 0.0),
-    (OrderStatus.ACCEPTED, 1.0),
-    (OrderStatus.PREPARING, 3.0),
-    (OrderStatus.OUT_FOR_DELIVERY, 12.0),
-    (OrderStatus.DELIVERED, 25.0),
+    (OrderStatus.ACCEPTED, 0.05),
+    (OrderStatus.PREPARING, 0.15),
+    (OrderStatus.OUT_FOR_DELIVERY, 0.55),
+    (OrderStatus.DELIVERED, 1.0),
 )
+DEFAULT_SIM_ETA_MIN: float = 25.0
 CANCELLABLE_STATUSES: frozenset[OrderStatus] = frozenset(
     {OrderStatus.PLACED, OrderStatus.ACCEPTED}
 )
@@ -44,20 +46,22 @@ def compute_order_status(
     *,
     placed_at: datetime,
     cancelled_at: datetime | None,
+    eta_minutes: float = DEFAULT_SIM_ETA_MIN,
     sim_speed: float = 1.0,
     now: datetime | None = None,
 ) -> OrderStatus:
-    """Pure on-read order status simulator — no background worker required."""
+    """Pure on-read order status simulator scaled by the order's own ETA and SIM_SPEED."""
     if cancelled_at is not None:
         return OrderStatus.CANCELLED
     ref = _as_utc(now or datetime.now(UTC))
     placed = _as_utc(placed_at)
     elapsed_sec = max(0.0, (ref - placed).total_seconds())
     scaled_min = (elapsed_sec / 60.0) * max(0.01, float(sim_speed))
+    base_eta = max(1.0, float(eta_minutes))
 
     status = OrderStatus.PLACED
-    for stage, threshold in STAGE_THRESHOLDS_MIN:
-        if scaled_min >= threshold:
+    for stage, fraction in STAGE_FRACTIONS:
+        if scaled_min >= base_eta * fraction:
             status = stage
     return status
 
@@ -66,21 +70,25 @@ def compute_order_timeline(
     *,
     placed_at: datetime,
     cancelled_at: datetime | None,
+    eta_minutes: float = DEFAULT_SIM_ETA_MIN,
     sim_speed: float = 1.0,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Return full status progression with reached flags and projected timestamps."""
+    """Return full status progression scaled by the order's own ETA and SIM_SPEED."""
     placed = _as_utc(placed_at)
     speed = max(0.01, float(sim_speed))
+    base_eta = max(1.0, float(eta_minutes))
     current = compute_order_status(
         placed_at=placed,
         cancelled_at=cancelled_at,
+        eta_minutes=base_eta,
         sim_speed=speed,
         now=now,
     )
     timeline: list[dict[str, Any]] = []
     reached_current = False
-    for stage, threshold_min in STAGE_THRESHOLDS_MIN:
+    for stage, fraction in STAGE_FRACTIONS:
+        threshold_min = base_eta * fraction
         eta_ts = placed + timedelta(minutes=threshold_min / speed)
         reached = False
         if current != OrderStatus.CANCELLED and not reached_current:
@@ -395,47 +403,60 @@ def _get_user_order_or_raise(db: Session, user_id: str, order_id: str) -> Order:
     return order
 
 
+def _compute_order_eta_minutes(
+    db: Session,
+    profile: Profile,
+    order: Order,
+    items: list[OrderItem],
+) -> int:
+    restaurant = db.get(Restaurant, order.restaurant_id)
+    if restaurant is None:
+        return int(DEFAULT_SIM_ETA_MIN)
+    user_lat, user_lng = get_user_coordinates(db, profile)
+    dish_preps: list[int] = []
+    for it in items:
+        d = db.get(Dish, it.dish_id)
+        if d is not None:
+            dish_preps.append(d.prep_minutes)
+    max_prep = max(dish_preps, default=15)
+    return compute_eta_minutes(
+        max_prep_minutes=max_prep,
+        rest_lat=restaurant.lat,
+        rest_lng=restaurant.lng,
+        user_lat=user_lat,
+        user_lng=user_lng,
+    )
+
+
 def track_order(db: Session, profile: Profile, *, order_id: str) -> dict[str, Any]:
-    """Return live simulated order status, timeline, and remaining ETA."""
+    """Return live simulated order status scaled by placement ETA, timeline, and remaining ETA."""
     order = _get_user_order_or_raise(db, profile.user_id, order_id)
     settings = get_settings()
     now = datetime.now(UTC)
+    restaurant = db.get(Restaurant, order.restaurant_id)
+    items = db.scalars(select(OrderItem).where(OrderItem.order_id == order.id)).all()
+    eta_at_placement = _compute_order_eta_minutes(db, profile, order, list(items))
+
     status = compute_order_status(
         placed_at=order.placed_at,
         cancelled_at=order.cancelled_at,
+        eta_minutes=eta_at_placement,
         sim_speed=settings.sim_speed,
         now=now,
     )
     timeline = compute_order_timeline(
         placed_at=order.placed_at,
         cancelled_at=order.cancelled_at,
+        eta_minutes=eta_at_placement,
         sim_speed=settings.sim_speed,
         now=now,
     )
-    restaurant = db.get(Restaurant, order.restaurant_id)
-    items = db.scalars(select(OrderItem).where(OrderItem.order_id == order.id)).all()
-    eta_at_placement: int | None = None
     remaining_minutes: int | None = None
-    if restaurant is not None:
-        user_lat, user_lng = get_user_coordinates(db, profile)
-        dish_preps: list[int] = []
-        for it in items:
-            d = db.get(Dish, it.dish_id)
-            if d is not None:
-                dish_preps.append(d.prep_minutes)
-        max_prep = max(dish_preps, default=15)
-        eta_at_placement = compute_eta_minutes(
-            max_prep_minutes=max_prep,
-            rest_lat=restaurant.lat,
-            rest_lng=restaurant.lng,
-            user_lat=user_lat,
-            user_lng=user_lng,
-        )
-        if status not in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
-            elapsed_min = (
-                max(0.0, (now - _as_utc(order.placed_at)).total_seconds()) / 60.0
-            ) * max(0.01, float(settings.sim_speed))
-            remaining_minutes = max(0, int(round(eta_at_placement - elapsed_min)))
+    if status not in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
+        elapsed_min = (
+            max(0.0, (now - _as_utc(order.placed_at)).total_seconds()) / 60.0
+        ) * max(0.01, float(settings.sim_speed))
+        remaining_minutes = max(0, int(round(eta_at_placement - elapsed_min)))
 
     return {
         "order_id": order.id,
@@ -465,9 +486,12 @@ def cancel_order(db: Session, profile: Profile, *, order_id: str) -> dict[str, A
     order = _get_user_order_or_raise(db, profile.user_id, order_id)
     settings = get_settings()
     now = datetime.now(UTC)
+    items = db.scalars(select(OrderItem).where(OrderItem.order_id == order.id)).all()
+    eta_at_placement = _compute_order_eta_minutes(db, profile, order, list(items))
     current = compute_order_status(
         placed_at=order.placed_at,
         cancelled_at=order.cancelled_at,
+        eta_minutes=eta_at_placement,
         sim_speed=settings.sim_speed,
         now=now,
     )
@@ -498,9 +522,12 @@ def list_orders(db: Session, profile: Profile, limit: int = 20) -> list[dict[str
     now = datetime.now(UTC)
     results: list[dict[str, Any]] = []
     for o in orders:
+        o_items = db.scalars(select(OrderItem).where(OrderItem.order_id == o.id)).all()
+        o_eta = _compute_order_eta_minutes(db, profile, o, list(o_items))
         st = compute_order_status(
             placed_at=o.placed_at,
             cancelled_at=o.cancelled_at,
+            eta_minutes=o_eta,
             sim_speed=settings.sim_speed,
             now=now,
         )

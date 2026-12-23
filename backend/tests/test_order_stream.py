@@ -69,13 +69,14 @@ def test_sse_immediate_status_heartbeat_and_end_on_delivered(tmp_path: Path) -> 
         assert reconn[0][0] == "status"
         assert reconn[0][1]["status"] == "PREPARING"
 
-        # 3) Stream ends immediately when DELIVERED
-        order.placed_at = datetime.now(UTC) - timedelta(minutes=30)
+        # 3) Stream ends immediately when DELIVERED and never reports remaining time
+        order.placed_at = datetime.now(UTC) - timedelta(minutes=120)
         db.commit()
         delivered_events = asyncio.run(collect(5.0))
         assert len(delivered_events) == 1
         assert delivered_events[0][0] == "status"
         assert delivered_events[0][1]["status"] == "DELIVERED"
+        assert delivered_events[0][1]["remaining_minutes"] is None
 
     get_engine().dispose()
     get_engine.cache_clear()

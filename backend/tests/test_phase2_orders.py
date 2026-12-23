@@ -50,16 +50,21 @@ def _eval_headers(client: TestClient, *, diet: str = "nonveg", city: str = "Beng
 
 def test_order_simulator_stages_and_sim_speed() -> None:
     placed = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    # Using a 25-minute ETA: PLACED(0%), ACCEPTED(5%=1.25m), PREPARING(15%=3.75m),
+    # OUT_FOR_DELIVERY(55%=13.75m), DELIVERED(100%=25m).
     assert (
-        compute_order_status(placed_at=placed, cancelled_at=None, sim_speed=1.0, now=placed)
+        compute_order_status(
+            placed_at=placed, cancelled_at=None, eta_minutes=25, sim_speed=1.0, now=placed
+        )
         == OrderStatus.PLACED
     )
     assert (
         compute_order_status(
             placed_at=placed,
             cancelled_at=None,
+            eta_minutes=25,
             sim_speed=1.0,
-            now=placed + timedelta(minutes=1, seconds=5),
+            now=placed + timedelta(minutes=1, seconds=20),
         )
         == OrderStatus.ACCEPTED
     )
@@ -67,6 +72,7 @@ def test_order_simulator_stages_and_sim_speed() -> None:
         compute_order_status(
             placed_at=placed,
             cancelled_at=None,
+            eta_minutes=25,
             sim_speed=1.0,
             now=placed + timedelta(minutes=5),
         )
@@ -76,8 +82,20 @@ def test_order_simulator_stages_and_sim_speed() -> None:
         compute_order_status(
             placed_at=placed,
             cancelled_at=None,
+            eta_minutes=25,
             sim_speed=1.0,
             now=placed + timedelta(minutes=15),
+        )
+        == OrderStatus.OUT_FOR_DELIVERY
+    )
+    # Never DELIVERED before its own ETA (24m59s < 25m -> still OUT_FOR_DELIVERY)
+    assert (
+        compute_order_status(
+            placed_at=placed,
+            cancelled_at=None,
+            eta_minutes=25,
+            sim_speed=1.0,
+            now=placed + timedelta(minutes=24, seconds=59),
         )
         == OrderStatus.OUT_FOR_DELIVERY
     )
@@ -85,18 +103,20 @@ def test_order_simulator_stages_and_sim_speed() -> None:
         compute_order_status(
             placed_at=placed,
             cancelled_at=None,
+            eta_minutes=25,
             sim_speed=1.0,
-            now=placed + timedelta(minutes=30),
+            now=placed + timedelta(minutes=25),
         )
         == OrderStatus.DELIVERED
     )
-    # With SIM_SPEED=10, 3 minutes real time == 30 minutes simulated -> DELIVERED
+    # With SIM_SPEED=4, 6m15s real time == 25m simulated -> DELIVERED
     assert (
         compute_order_status(
             placed_at=placed,
             cancelled_at=None,
-            sim_speed=10.0,
-            now=placed + timedelta(minutes=3),
+            eta_minutes=25,
+            sim_speed=4.0,
+            now=placed + timedelta(minutes=6, seconds=15),
         )
         == OrderStatus.DELIVERED
     )
@@ -104,6 +124,7 @@ def test_order_simulator_stages_and_sim_speed() -> None:
         compute_order_status(
             placed_at=placed,
             cancelled_at=placed + timedelta(seconds=30),
+            eta_minutes=25,
             sim_speed=10.0,
             now=placed + timedelta(minutes=30),
         )

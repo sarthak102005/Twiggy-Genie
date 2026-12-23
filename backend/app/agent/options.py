@@ -69,6 +69,7 @@ def extract_options_from_tool_result(
                         "price": int(d.get("price", 0)),
                         "spice_level": d.get("spice_level"),
                         "eta_minutes": d.get("eta_minutes") or r.get("eta_minutes"),
+                        "allergens": list(d.get("allergens") or []),
                     }
                 )
                 if len(options) >= max_options:
@@ -90,6 +91,7 @@ def extract_options_from_tool_result(
                     "price": int(d.get("price", 0)),
                     "spice_level": d.get("spice_level"),
                     "eta_minutes": d.get("eta_minutes") or rest.get("eta_minutes"),
+                    "allergens": list(d.get("allergens") or []),
                 }
             )
             if len(options) >= max_options:

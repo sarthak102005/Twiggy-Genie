@@ -263,3 +263,33 @@ def build_grounded_template_reply(facts: AllowedFacts, user_text: str = "") -> s
             lines.append(f"- {r['name']}{eta_part}")
     lines.append("Which one would you like me to add to your cart?")
     return "\n".join(lines)
+
+
+_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
+
+
+def strip_markdown_tables(reply: str, has_options: bool = False) -> str:
+    """Remove raw markdown tables (pipes & separator rows) from a model reply."""
+    lines = reply.splitlines()
+    saw_table = False
+    kept: list[str] = []
+    for line in lines:
+        if _TABLE_ROW_RE.match(line) or _TABLE_SEP_RE.match(line):
+            saw_table = True
+            continue
+        kept.append(line)
+
+    if not saw_table:
+        return reply
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    if has_options:
+        if not cleaned or len(cleaned) < 20:
+            return (
+                "Here are the top matching safe options below. "
+                "Tap a card or reply with its number to add it to your cart."
+            )
+    if not cleaned:
+        return "I couldn't format that cleanly — please check the option cards below."
+    return cleaned

@@ -1,4 +1,24 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+
+/** Safe inline renderer: supports **bold** and line breaks only (no raw HTML). */
+function renderSafeMarkdown(text: string): ReactNode {
+  const lines = text.split("\n");
+  return lines.map((line, li) => {
+    const parts = line.split(/(\*\*[^*]+\*\*)/g);
+    return (
+      <Fragment key={li}>
+        {parts.map((part, pi) =>
+          part.startsWith("**") && part.endsWith("**") && part.length > 4 ? (
+            <strong key={pi}>{part.slice(2, -2)}</strong>
+          ) : (
+            <Fragment key={pi}>{part}</Fragment>
+          ),
+        )}
+        {li < lines.length - 1 && <br />}
+      </Fragment>
+    );
+  });
+}
 import { api, streamChat } from "../api";
 import type {
   CartData,
@@ -173,7 +193,11 @@ export function ChatScreen({ profile }: { profile: Profile }) {
                     : "bg-slate-100 text-slate-900"
                 }`}
               >
-                {m.content || (streaming && m.role === "assistant" ? "Thinking..." : "")}
+                {m.content
+                  ? renderSafeMarkdown(m.content)
+                  : streaming && m.role === "assistant"
+                    ? "Thinking..."
+                    : ""}
               </div>
 
               {m.toolTrace && m.toolTrace.length > 0 && (
@@ -217,6 +241,11 @@ export function ChatScreen({ profile }: { profile: Profile }) {
                         {" · "}
                         <span className="font-mono text-slate-400">{opt.dish_id}</span>
                       </p>
+                      {opt.allergens && opt.allergens.length > 0 && (
+                        <p className="text-[10px] text-amber-700 mt-0.5">
+                          Contains: {opt.allergens.map((a) => a.replace("_", " ")).join(", ")}
+                        </p>
+                      )}
                     </button>
                   ))}
                 </div>

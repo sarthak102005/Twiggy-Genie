@@ -82,6 +82,7 @@ export interface DishOption {
   price: number;
   spice_level?: number | null;
   eta_minutes?: number | null;
+  allergens?: string[];
 }
 
 export interface ToolTraceEntry {

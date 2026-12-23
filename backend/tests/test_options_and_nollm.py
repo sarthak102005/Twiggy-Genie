@@ -365,3 +365,133 @@ def test_deterministic_pick_over_budget_cap_returns_over_budget_cap() -> None:
     assert mcp.calls == [("add_to_cart", {"dish_id": "D9001", "quantity": 1, "budget_cap": 300})]
     assert "OVER_BUDGET_CAP" in state["final_reply"]
     assert "300" in state["final_reply"]
+
+
+def test_options_sse_emitted_from_search_result_and_tables_stripped() -> None:
+    from app.agent.grounding import strip_markdown_tables
+
+    # Table stripping check
+    raw = (
+        "Sure! Here are your dishes:\n"
+        "| Dish | Restaurant | Price |\n"
+        "|---|---|---|\n"
+        "| Kadai Paneer | Spice Hub | ₹272 |\n"
+    )
+    cleaned = strip_markdown_tables(raw, has_options=True)
+    assert "|" not in cleaned
+    assert "Kadai Paneer" not in cleaned
+
+    table_only = "| Dish | Price |\n|---|---|\n| Dosa | ₹150 |"
+    fallback = strip_markdown_tables(table_only, has_options=True)
+    assert "|" not in fallback
+    assert "Tap a card" in fallback
+
+    # Deterministic options SSE emitted straight from search_restaurants (not model text)
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def capture(ev: str, data: dict[str, Any]) -> None:
+        events.append((ev, data))
+
+    class _SearchMCP:
+        async def get_safe_tools_for_llm(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "type": "function",
+                    "function": {"name": "search_restaurants", "parameters": {"type": "object"}},
+                }
+            ]
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any]
+        ) -> tuple[bool, dict[str, Any]]:
+            return False, {
+                "restaurants": [
+                    {
+                        "id": "R001",
+                        "name": "Chaat Hub 1",
+                        "eta_minutes": 18,
+                        "matching_dishes": [
+                            {
+                                "id": "D0001",
+                                "name": "Kadai Paneer",
+                                "price": 272,
+                                "spice_level": 4,
+                                "eta_minutes": 18,
+                                "allergens": ["dairy"],
+                            },
+                            {
+                                "id": "D0002",
+                                "name": "Aloo Paratha",
+                                "price": 240,
+                                "spice_level": 3,
+                                "eta_minutes": 20,
+                                "allergens": ["gluten"],
+                            },
+                        ],
+                    }
+                ]
+            }
+
+    class _TableLLM:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def complete(self, **kwargs: Any) -> LLMResponse:
+            self.step += 1
+            if self.step == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCallSpec(
+                            id="s1",
+                            name="search_restaurants",
+                            arguments={"query": "veg", "max_price": 300},
+                        )
+                    ],
+                    provider="groq",
+                    model="openai/gpt-oss-120b",
+                    input_tokens=100,
+                    output_tokens=20,
+                    latency_ms=50,
+                )
+            return LLMResponse(
+                content="| Dish | Price |\n|---|---|\n| **Kadai Paneer** | ₹272 |",
+                tool_calls=[],
+                provider="groq",
+                model="openai/gpt-oss-120b",
+                input_tokens=100,
+                output_tokens=20,
+                latency_ms=50,
+            )
+
+    graph = build_genie_graph(
+        mcp_client=_SearchMCP(),  # type: ignore[arg-type]
+        llm_router=_TableLLM(),  # type: ignore[arg-type]
+        emit=capture,
+    )
+    state = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "spicy veg dish under 300",
+                "confirm_pressed": False,
+                "history": [],
+                "diet": "veg",
+                "city": "Bengaluru",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "last_options": [],
+                "tool_trace": [],
+            }
+        )
+    )
+    opt_events = [data for ev, data in events if ev == "options"]
+    assert len(opt_events) == 1
+    opts = opt_events[0]["options"]
+    assert [o["dish_id"] for o in opts] == ["D0001", "D0002"]
+    assert opts[0]["allergens"] == ["dairy"]
+    assert state["last_options"] == opts
+    assert "|" not in state["final_reply"]
+    assert resolve_option_pick("the first", state["last_options"])[0]["dish_id"] == "D0001"  # type: ignore[index]
+    assert resolve_option_pick("2", state["last_options"])[0]["dish_id"] == "D0002"  # type: ignore[index]

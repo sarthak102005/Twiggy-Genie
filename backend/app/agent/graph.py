@@ -31,13 +31,13 @@ from app.agent.constraints import (
 from app.agent.grounding import (
     build_grounded_template_reply,
     collect_allowed_facts,
+    strip_markdown_tables,
     validate_reply_grounding,
 )
 from app.agent.mcp_client import FORBIDDEN_LLM_TOOLS, MCPHttpClient
 from app.agent.options import (
     AmbiguousPick,
     allowed_dish_ids_from_state,
-    derive_displayed_options,
     extract_options_from_tool_result,
     format_options_for_prompt,
     is_cancel_command,
@@ -63,6 +63,7 @@ Rules:
 - On preview_order, show items, total, ETA, and ask user to confirm.
 - Above ₹2,000, ask user to confirm the amount first.
 - Only mention allergens the user asked about or that block an item.
+- Write at most 2 short sentences. Never output tables, bullet lists of dishes, or markdown.
 - Understand English and Hinglish. Handle self-corrections naturally. Be brief."""
 
 
@@ -508,13 +509,10 @@ def build_genie_graph(
             # Still ungrounded after retry -> deterministic template built from tool results
             reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
-        # Derive last_options strictly from the dishes displayed in the FINAL accepted reply,
-        # in displayed order — NEVER from every earlier tool result.
-        candidates = list(state.get("candidate_options") or state.get("last_options") or [])
-        displayed = derive_displayed_options(reply, candidates)
-        final_last_options = displayed if displayed else list(state.get("last_options") or [])
-        if final_last_options:
-            await _emit("options", {"options": final_last_options})
+        # Always strip raw markdown tables; keep last_options EXACTLY as emitted by
+        # structured search_restaurants results (never parsed from model text).
+        final_last_options = list(state.get("last_options") or [])
+        reply = strip_markdown_tables(reply, has_options=bool(final_last_options))
 
         await _emit("token", {"text": reply})
         return {
@@ -687,7 +685,12 @@ def build_genie_graph(
             if is_err:
                 await _emit("error", {"tool": tc.name, **payload})
             else:
-                if tc.name in {"search_restaurants", "get_menu"}:
+                if tc.name == "search_restaurants":
+                    extracted = extract_options_from_tool_result(tc.name, payload, max_options=5)
+                    if extracted:
+                        state = {**state, "last_options": extracted, "candidate_options": extracted}
+                        await _emit("options", {"options": extracted})
+                elif tc.name == "get_menu":
                     extracted = extract_options_from_tool_result(tc.name, payload, max_options=50)
                     if extracted:
                         existing_cands = list(state.get("candidate_options") or [])
@@ -745,9 +748,12 @@ def build_genie_graph(
                     }
                 )
                 if not a_err:
-                    alt_opts = extract_options_from_tool_result("search_restaurants", a_payload)
+                    alt_opts = extract_options_from_tool_result(
+                        "search_restaurants", a_payload, max_options=5
+                    )
                     if alt_opts:
-                        state = {**state, "last_options": alt_opts}
+                        state = {**state, "last_options": alt_opts, "candidate_options": alt_opts}
+                        await _emit("options", {"options": alt_opts})
                     msgs.append(
                         {
                             "role": "user",

@@ -130,6 +130,11 @@ export function ProfileScreen({
               onChange={(e) => setAddress(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
+            {/^default address|^eval address/i.test(address.trim()) && (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 mt-1.5">
+                You are still using the default placeholder address. Please update it before ordering.
+              </p>
+            )}
           </div>
 
           <div>

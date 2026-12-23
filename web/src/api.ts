@@ -1,4 +1,21 @@
-import type { CartData, OrderDetail, OrderSummary, Profile, SearchRestaurant } from "./types";
+import type {
+  CartData,
+  OrderDetail,
+  OrderSummary,
+  PreviewData,
+  Profile,
+  SearchRestaurant,
+} from "./types";
+
+export class ApiError extends Error {
+  code?: string;
+  hint?: string;
+  constructor(message: string, code?: string, hint?: string) {
+    super(message);
+    this.code = code;
+    this.hint = hint;
+  }
+}
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -8,7 +25,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ message: res.statusText }));
-    throw new Error(body.message || body.detail || `Request failed (${res.status})`);
+    throw new ApiError(
+      body.message || body.detail || `Request failed (${res.status})`,
+      body.code,
+      body.hint,
+    );
   }
   return res.json() as Promise<T>;
 }
@@ -35,6 +56,11 @@ export const api = {
   getCart: () => req<CartData>("/api/cart"),
   mutateCart: (body: { dish_id: string; quantity: number; mode?: "add" | "set" }) =>
     req<CartData>("/api/cart", { method: "POST", body: JSON.stringify(body) }),
+  previewOrder: (acknowledgeHighValue = false) =>
+    req<PreviewData>("/api/cart/preview", {
+      method: "POST",
+      body: JSON.stringify({ acknowledge_high_value: acknowledgeHighValue }),
+    }),
   searchRestaurants: (params: URLSearchParams) =>
     req<{ restaurants: SearchRestaurant[] }>(`/api/restaurants?${params.toString()}`),
   listOrders: () => req<{ orders: OrderSummary[] }>("/api/orders"),

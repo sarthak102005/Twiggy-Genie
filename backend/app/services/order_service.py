@@ -413,29 +413,38 @@ def track_order(db: Session, profile: Profile, *, order_id: str) -> dict[str, An
         now=now,
     )
     restaurant = db.get(Restaurant, order.restaurant_id)
-    eta: int | None = None
-    if restaurant is not None and status not in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
+    items = db.scalars(select(OrderItem).where(OrderItem.order_id == order.id)).all()
+    eta_at_placement: int | None = None
+    remaining_minutes: int | None = None
+    if restaurant is not None:
         user_lat, user_lng = get_user_coordinates(db, profile)
-        elapsed_min = (
-            max(0.0, (now - _as_utc(order.placed_at)).total_seconds()) / 60.0
-        ) * max(0.01, float(settings.sim_speed))
-        base_eta = compute_eta_minutes(
-            max_prep_minutes=15,
+        dish_preps: list[int] = []
+        for it in items:
+            d = db.get(Dish, it.dish_id)
+            if d is not None:
+                dish_preps.append(d.prep_minutes)
+        max_prep = max(dish_preps, default=15)
+        eta_at_placement = compute_eta_minutes(
+            max_prep_minutes=max_prep,
             rest_lat=restaurant.lat,
             rest_lng=restaurant.lng,
             user_lat=user_lat,
             user_lng=user_lng,
         )
-        eta = max(0, int(round(base_eta - elapsed_min)))
+        if status not in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
+            elapsed_min = (
+                max(0.0, (now - _as_utc(order.placed_at)).total_seconds()) / 60.0
+            ) * max(0.01, float(settings.sim_speed))
+            remaining_minutes = max(0, int(round(eta_at_placement - elapsed_min)))
 
-    items = db.scalars(select(OrderItem).where(OrderItem.order_id == order.id)).all()
     return {
         "order_id": order.id,
         "restaurant_id": order.restaurant_id,
         "restaurant_name": restaurant.name if restaurant else order.restaurant_id,
         "status": status.value,
         "total": order.total,
-        "eta_minutes": eta,
+        "eta_minutes": eta_at_placement,
+        "remaining_minutes": remaining_minutes,
         "placed_at": _as_utc(order.placed_at).isoformat(),
         "cancelled_at": _as_utc(order.cancelled_at).isoformat() if order.cancelled_at else None,
         "timeline": timeline,

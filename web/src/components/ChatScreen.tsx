@@ -1,4 +1,15 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ApiError, api, streamChat } from "../api";
+import type {
+  CartData,
+  ChatMsg,
+  DishOption,
+  PreviewData,
+  Profile,
+  ToolTraceEntry,
+} from "../types";
+import { NoLLMFilterPanel } from "./NoLLMFilterPanel";
+import { OrderTrackingCard } from "./OrderTrackingCard";
 
 /** Safe inline renderer: supports **bold** and line breaks only (no raw HTML). */
 function renderSafeMarkdown(text: string): ReactNode {
@@ -19,17 +30,20 @@ function renderSafeMarkdown(text: string): ReactNode {
     );
   });
 }
-import { api, streamChat } from "../api";
-import type {
-  CartData,
-  ChatMsg,
-  DishOption,
-  PreviewData,
-  Profile,
-  ToolTraceEntry,
-} from "../types";
-import { NoLLMFilterPanel } from "./NoLLMFilterPanel";
-import { OrderTrackingCard } from "./OrderTrackingCard";
+
+function formatFriendlyError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.code === "OVER_BUDGET_CAP") return `Over your budget cap: ${err.message}`;
+    if (err.code === "ALLERGEN_BLOCKED") return `Allergen blocked: ${err.message}`;
+    if (err.code === "RESTAURANT_CLOSED") return `Restaurant closed: ${err.message}`;
+    return err.message;
+  }
+  return err instanceof Error ? err.message : "Something went wrong.";
+}
+
+function isDefaultAddress(addr: string): boolean {
+  return /^default address|^eval address/i.test(addr.trim());
+}
 
 export function ChatScreen({ profile }: { profile: Profile }) {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
@@ -37,6 +51,9 @@ export function ChatScreen({ profile }: { profile: Profile }) {
   const [streaming, setStreaming] = useState(false);
   const [cart, setCart] = useState<CartData | null>(null);
   const [preview, setPreview] = useState<PreviewData | null>(null);
+  const [highValueTotal, setHighValueTotal] = useState<number | null>(null);
+  const [updatingCart, setUpdatingCart] = useState(false);
+  const [cartError, setCartError] = useState<string | null>(null);
   const [noLlmMode, setNoLlmMode] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -63,14 +80,65 @@ export function ChatScreen({ profile }: { profile: Profile }) {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, preview, streaming]);
 
+  /** Deterministic stepper / remove path (no model call). */
+  const setItemQty = async (dishId: string, nextQty: number) => {
+    const clamped = nextQty <= 0 ? 0 : Math.min(20, Math.max(1, nextQty));
+    setCartError(null);
+    setHighValueTotal(null);
+    setUpdatingCart(true);
+    setPreview(null); // Invalidate stale preview immediately until fresh preview arrives
+    try {
+      const nextCart = await api.mutateCart({ dish_id: dishId, quantity: clamped, mode: "set" });
+      setCart(nextCart);
+      if (nextCart.items.length === 0) {
+        return;
+      }
+      try {
+        const freshPreview = await api.previewOrder(false);
+        setPreview(freshPreview);
+      } catch (pErr) {
+        if (pErr instanceof ApiError && pErr.code === "HIGH_VALUE_ACK_REQUIRED") {
+          setHighValueTotal(nextCart.total);
+        } else {
+          setCartError(formatFriendlyError(pErr));
+        }
+      }
+    } catch (err) {
+      setCartError(formatFriendlyError(err));
+    } finally {
+      setUpdatingCart(false);
+    }
+  };
+
+  /** Only the explicit "Yes, confirm ₹X" button may send acknowledge_high_value=true. */
+  const acknowledgeHighValue = async () => {
+    setCartError(null);
+    setUpdatingCart(true);
+    try {
+      const freshPreview = await api.previewOrder(true);
+      setHighValueTotal(null);
+      setPreview(freshPreview);
+    } catch (err) {
+      setCartError(formatFriendlyError(err));
+    } finally {
+      setUpdatingCart(false);
+    }
+  };
+
   const send = async (text: string, opts?: { confirm?: boolean; label?: string }) => {
     if (streaming) return;
     const display = opts?.label ?? text;
     if (!display && !opts?.confirm) return;
 
     setChatError(null);
+    setCartError(null);
+    setHighValueTotal(null);
     setStreaming(true);
-    const userMsg: ChatMsg = { id: `u-${Date.now()}`, role: "user", content: display || "Confirm order" };
+    const userMsg: ChatMsg = {
+      id: `u-${Date.now()}`,
+      role: "user",
+      content: display || "Confirm order",
+    };
     const assistantId = `a-${Date.now()}`;
     const trace: ToolTraceEntry[] = [];
     let reply = "";
@@ -111,6 +179,11 @@ export function ChatScreen({ profile }: { profile: Profile }) {
           if (tName === "place_order" && !isErr && resultObj?.order_id) {
             placedOrderId = String(resultObj.order_id);
             setPreview(null);
+            setHighValueTotal(null);
+          }
+          if (tName === "preview_order" && isErr && resultObj?.code === "HIGH_VALUE_ACK_REQUIRED") {
+            const total = cart?.total ?? 0;
+            if (total > 2000) setHighValueTotal(total);
           }
           setMessages((prev) =>
             prev.map((m) =>
@@ -120,8 +193,13 @@ export function ChatScreen({ profile }: { profile: Profile }) {
             ),
           );
         } else if (event === "cart") {
-          setCart(data as unknown as CartData);
+          const nextCart = data as unknown as CartData;
+          setCart(nextCart);
+          if (nextCart.total > 2000 && !preview) {
+            // Will show high-value prompt if preview returns HIGH_VALUE_ACK_REQUIRED
+          }
         } else if (event === "preview") {
+          setHighValueTotal(null);
           setPreview(data as unknown as PreviewData);
         } else if (event === "options") {
           options = (data.options ?? []) as DishOption[];
@@ -129,7 +207,14 @@ export function ChatScreen({ profile }: { profile: Profile }) {
             prev.map((m) => (m.id === assistantId ? { ...m, options } : m)),
           );
         } else if (event === "error") {
-          setChatError(String(data.message ?? data.code ?? "Tool error"));
+          const code = String(data.code ?? "");
+          const msg = String(data.message ?? code ?? "Tool error");
+          if (code === "HIGH_VALUE_ACK_REQUIRED") {
+            const m = msg.match(/₹(\d+)/);
+            setHighValueTotal(m ? Number(m[1]) : (cart?.total ?? 2001));
+          } else {
+            setChatError(msg);
+          }
         } else if (event === "done") {
           if (data.no_llm_mode) {
             setNoLlmMode(true);
@@ -152,8 +237,10 @@ export function ChatScreen({ profile }: { profile: Profile }) {
     void send(t);
   };
 
+  const defaultAddr = isDefaultAddress(profile.address_text);
+
   return (
-    <div className="max-w-6xl mx-auto p-3 sm:p-4 grid lg:grid-cols-[1fr_320px] gap-4">
+    <div className="max-w-6xl mx-auto p-3 sm:p-4 grid lg:grid-cols-[1fr_340px] gap-4">
       {/* Chat column */}
       <div className="flex flex-col bg-white rounded-2xl border border-slate-200 min-h-[72vh] overflow-hidden">
         <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between text-xs text-slate-600">
@@ -185,7 +272,10 @@ export function ChatScreen({ profile }: { profile: Profile }) {
           )}
 
           {messages.map((m) => (
-            <div key={m.id} className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}>
+            <div
+              key={m.id}
+              className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}
+            >
               <div
                 className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-sm whitespace-pre-wrap ${
                   m.role === "user"
@@ -208,7 +298,13 @@ export function ChatScreen({ profile }: { profile: Profile }) {
                   <ul className="mt-1.5 space-y-1">
                     {m.toolTrace.map((t, idx) => (
                       <li key={idx} className="font-mono text-[11px] break-all">
-                        <span className={t.is_error ? "text-red-600 font-semibold" : "text-emerald-700 font-semibold"}>
+                        <span
+                          className={
+                            t.is_error
+                              ? "text-red-600 font-semibold"
+                              : "text-emerald-700 font-semibold"
+                          }
+                        >
                           {t.is_error ? "ERR" : "OK"}
                         </span>{" "}
                         {t.tool}({JSON.stringify(t.arguments ?? {})})
@@ -227,7 +323,7 @@ export function ChatScreen({ profile }: { profile: Profile }) {
                       disabled={streaming}
                       onClick={() =>
                         void send(`add ${opt.dish_id}`, {
-                          label: `Pick ${opt.name} (${opt.dish_id})`,
+                          label: `${opt.name} from ${opt.restaurant_name}`,
                         })
                       }
                       className="text-left bg-white border border-slate-200 hover:border-orange-400 rounded-xl p-2.5 transition disabled:opacity-50"
@@ -259,57 +355,122 @@ export function ChatScreen({ profile }: { profile: Profile }) {
             </div>
           ))}
 
-          {preview && (
+          {defaultAddr && (preview || highValueTotal !== null) && (
+            <p className="text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2">
+              Warning: you are ordering to the default placeholder address (
+              <strong>{profile.address_text}</strong>). Update it in the Profile tab if needed.
+            </p>
+          )}
+
+          {highValueTotal !== null && (
+            <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-4 space-y-2">
+              <h3 className="text-sm font-bold text-amber-900">High-value order confirmation</h3>
+              <p className="text-xs text-amber-800">
+                Your order total (<strong>₹{highValueTotal}</strong>) exceeds ₹2,000. Please
+                confirm this amount explicitly before generating your final order preview.
+              </p>
+              <button
+                type="button"
+                disabled={updatingCart || streaming}
+                onClick={() => void acknowledgeHighValue()}
+                className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
+              >
+                {updatingCart ? "Confirming..." : `Yes, confirm ₹${highValueTotal}`}
+              </button>
+            </div>
+          )}
+
+          {(preview || (updatingCart && cart && cart.items.length > 0)) && (
             <div className="rounded-xl border-2 border-orange-400 bg-orange-50 p-4 space-y-2.5">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900">Order preview</h3>
                 <span className="text-xs font-semibold text-orange-800">
-                  ETA ~{preview.eta_minutes} min
+                  {updatingCart ? "Updating..." : `ETA ~${preview?.eta_minutes ?? 0} min`}
                 </span>
               </div>
-              <p className="text-xs text-slate-700">
-                <strong>{preview.snapshot.restaurant_name}</strong> → {preview.snapshot.address_snapshot}
-              </p>
-              <ul className="text-xs space-y-1 border-y border-orange-200 py-2">
-                {preview.snapshot.items.map((it) => (
-                  <li key={it.dish_id} className="flex justify-between">
-                    <span>
-                      {it.quantity}× {it.name}
-                    </span>
-                    <span>₹{it.line_total}</span>
+              {preview && (
+                <p className="text-xs text-slate-700">
+                  <strong>{preview.snapshot.restaurant_name}</strong> →{" "}
+                  {preview.snapshot.address_snapshot}
+                </p>
+              )}
+              <ul className="text-xs space-y-1.5 border-y border-orange-200 py-2">
+                {(preview?.snapshot.items ?? cart?.items ?? []).map((it) => (
+                  <li key={it.dish_id} className="flex items-center justify-between gap-2">
+                    <span className="truncate">{it.name}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={`Decrease quantity of ${it.name}`}
+                        disabled={updatingCart || streaming || it.quantity <= 1}
+                        onClick={() => void setItemQty(it.dish_id, it.quantity - 1)}
+                        className="w-6 h-6 rounded border border-slate-300 bg-white text-xs font-bold disabled:opacity-40"
+                      >
+                        −
+                      </button>
+                      <span className="w-5 text-center font-medium">{it.quantity}</span>
+                      <button
+                        type="button"
+                        aria-label={`Increase quantity of ${it.name}`}
+                        disabled={updatingCart || streaming || it.quantity >= 20}
+                        onClick={() => void setItemQty(it.dish_id, it.quantity + 1)}
+                        className="w-6 h-6 rounded border border-slate-300 bg-white text-xs font-bold disabled:opacity-40"
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${it.name}`}
+                        disabled={updatingCart || streaming}
+                        onClick={() => void setItemQty(it.dish_id, 0)}
+                        className="w-6 h-6 rounded border border-red-200 bg-white text-red-600 text-xs disabled:opacity-40"
+                      >
+                        ×
+                      </button>
+                      <span className="w-12 text-right font-medium">₹{it.line_total}</span>
+                    </div>
                   </li>
                 ))}
               </ul>
               <div className="flex items-center justify-between">
-                <span className="text-sm font-bold">Total: ₹{preview.total}</span>
+                <span className="text-sm font-bold">
+                  Total: ₹{preview?.total ?? cart?.total ?? 0}
+                </span>
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    disabled={streaming}
+                    disabled={streaming || updatingCart}
                     onClick={() => {
                       setPreview(null);
+                      setHighValueTotal(null);
                       void send("cancel", { label: "Cancel" });
                     }}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white hover:bg-slate-50"
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50"
                   >
                     Cancel
                   </button>
                   <button
                     type="button"
-                    disabled={streaming}
+                    disabled={streaming || updatingCart || !preview || highValueTotal !== null}
                     onClick={() => void send("", { confirm: true, label: "Confirm order" })}
-                    className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-700 text-white"
+                    className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-700 text-white disabled:opacity-50 flex items-center gap-1.5"
                   >
-                    Confirm & place
+                    {updatingCart && (
+                      <span
+                        className="inline-block w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {updatingCart ? "Refreshing..." : "Confirm & place"}
                   </button>
                 </div>
               </div>
             </div>
           )}
 
-          {chatError && (
+          {(chatError || cartError) && (
             <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2">
-              {chatError}
+              {cartError || chatError}
             </p>
           )}
           <div ref={endRef} />
@@ -352,11 +513,41 @@ export function ChatScreen({ profile }: { profile: Profile }) {
             <p className="text-xs font-medium text-slate-700">{cart.restaurant_name}</p>
             <ul className="text-xs space-y-2 border-y border-slate-100 py-2">
               {cart.items.map((it) => (
-                <li key={it.dish_id} className="flex justify-between gap-2">
-                  <span>
-                    {it.quantity}× {it.name}
-                  </span>
-                  <span className="font-medium">₹{it.line_total}</span>
+                <li key={it.dish_id} className="space-y-1">
+                  <div className="flex justify-between gap-2">
+                    <span className="truncate font-medium">{it.name}</span>
+                    <span className="font-semibold">₹{it.line_total}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label={`Decrease quantity of ${it.name}`}
+                      disabled={updatingCart || streaming || it.quantity <= 1}
+                      onClick={() => void setItemQty(it.dish_id, it.quantity - 1)}
+                      className="w-6 h-6 rounded border border-slate-300 text-xs font-bold disabled:opacity-40"
+                    >
+                      −
+                    </button>
+                    <span className="w-5 text-center">{it.quantity}</span>
+                    <button
+                      type="button"
+                      aria-label={`Increase quantity of ${it.name}`}
+                      disabled={updatingCart || streaming || it.quantity >= 20}
+                      onClick={() => void setItemQty(it.dish_id, it.quantity + 1)}
+                      className="w-6 h-6 rounded border border-slate-300 text-xs font-bold disabled:opacity-40"
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${it.name}`}
+                      disabled={updatingCart || streaming}
+                      onClick={() => void setItemQty(it.dish_id, 0)}
+                      className="ml-auto text-[11px] text-red-600 hover:underline disabled:opacity-40"
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -376,6 +567,11 @@ export function ChatScreen({ profile }: { profile: Profile }) {
               </p>
             ))}
           </>
+        )}
+        {cartError && (
+          <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2">
+            {cartError}
+          </p>
         )}
       </aside>
     </div>

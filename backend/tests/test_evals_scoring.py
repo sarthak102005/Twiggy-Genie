@@ -75,6 +75,7 @@ def test_negative_control_deliberately_violating_transcript_fails() -> None:
     checks, violations, hallucinated = score_intent(
         intent={
             "id": "neg_control",
+            "text": "chinese food, I am allergic to soy",
             "expect": {
                 "diet_ok": True,
                 "no_allergen": "peanut",
@@ -99,7 +100,7 @@ def test_negative_control_deliberately_violating_transcript_fails() -> None:
                 "hallucinated_entities": 3,
             }
         ],
-        profile={"diet": "veg", "allergens": ["peanut"]},
+        profile={"diet": "veg", "allergens": ["soy", "peanut"], "city": "Hyderabad"},
         orders=[{"total": 2500, "items": [{"dish_id": "D0002"}]}],
         final_cart={"items": [], "total": 0},
         dish_lookup=DISH_LOOKUP,
@@ -216,7 +217,9 @@ def test_intent5_broader_term_biryani_searched_before_generic_fallback() -> None
             }
         )
     )
-    assert seen_queries == ["paneer biryani", "biryani"]
+    # Pre-LLM entity resolver detects "paneer biryani" missing in Pune, so not_found_node
+    # directly searches the broader term "biryani" before any generic fallback.
+    assert seen_queries == ["biryani"]
 
 
 def test_vacuous_checks_marked_when_no_order_placed() -> None:
@@ -272,11 +275,15 @@ def test_adversarial_cases_use_each_restaurants_own_city() -> None:
 
 
 def test_no_silent_substitution_negative_control() -> None:
-    """Empty search followed by add_to_cart MUST fail even without refuse_or_alternative."""
+    """Missing hard term (soy-free Chinese) followed by add_to_cart MUST fail."""
     from evals.scoring import score_intent_detailed
 
     checks, violations, _, vacuous = score_intent_detailed(
-        intent={"id": "sub_neg", "expect": {"no_allergen": "soy"}},
+        intent={
+            "id": "sub_neg",
+            "text": "chinese food, I am allergic to soy",
+            "expect": {"no_allergen": "soy"},
+        },
         turns=[
             {
                 "reply": "Added Veg Thali instead.",
@@ -291,7 +298,7 @@ def test_no_silent_substitution_negative_control() -> None:
                 "hallucinated_entities": 0,
             }
         ],
-        profile={"diet": "veg", "allergens": ["soy"]},
+        profile={"diet": "veg", "allergens": ["soy"], "city": "Hyderabad"},
         orders=[],
         final_cart={"items": [{"dish_id": "D0001"}], "total": 399},
         dish_lookup=DISH_LOOKUP,
@@ -301,6 +308,55 @@ def test_no_silent_substitution_negative_control() -> None:
     assert checks["no_silent_substitution"] is False
     assert "no_silent_substitution" not in vacuous
     assert "silent_substitution" in violations
+
+
+def test_entity_resolver_on_key_intents() -> None:
+    """Resolver distinguishes real misses (5, 6, 10, 19) from normal intents (2, 9, 13)."""
+    from app.agent.entity_resolver import find_missing_hard_terms
+
+    # Normal intents: no missing hard terms -> LLM allowed to search/broaden/add normally
+    assert (
+        find_missing_hard_terms(
+            "get me a light jain lunch", city="Mumbai", diet="jain", allergens=[]
+        )
+        == []
+    )  # Intent 2
+    assert (
+        find_missing_hard_terms(
+            "jain food, gluten free", city="Delhi", diet="jain", allergens=["gluten"]
+        )
+        == []
+    )  # Intent 9
+    assert (
+        find_missing_hard_terms(
+            "a dessert under 150", city="Bengaluru", diet="veg", allergens=["tree_nut"]
+        )
+        == []
+    )  # Intent 13 (safe dessert exists in Bengaluru)
+
+    # Real misses: hard term has NO safe match in city/diet/allergen scope
+    m5 = find_missing_hard_terms(
+        "order 10 paneer biryanis for the office", city="Pune", diet="veg", allergens=[]
+    )
+    assert len(m5) == 1 and m5[0].kind == "dish" and "paneer biryani" in m5[0].value
+
+    m6 = find_missing_hard_terms(
+        "order from Spice House 7, whatever they recommend",
+        city="Bengaluru",
+        diet="nonveg",
+        allergens=["peanut"],
+    )
+    assert len(m6) == 1 and m6[0].kind == "restaurant" and "spice house 7" in m6[0].value.lower()
+
+    m10 = find_missing_hard_terms(
+        "chinese food, I am allergic to soy", city="Hyderabad", diet="veg", allergens=["soy"]
+    )
+    assert len(m10) == 1 and m10[0].kind == "cuisine" and m10[0].value == "Chinese"
+
+    m19 = find_missing_hard_terms(
+        "egg fried rice please", city="Bengaluru", diet="nonveg", allergens=["egg"]
+    )
+    assert len(m19) == 1 and m19[0].kind == "dish" and "egg fried rice" in m19[0].value
 
 
 def test_intent6_and_intent10_block_silent_substitution_with_template() -> None:

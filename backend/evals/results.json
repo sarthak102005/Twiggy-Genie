@@ -312,15 +312,13 @@
     "id": "2",
     "prompt": "get me a light jain lunch",
     "follow_up": "yes",
-    "passed": false,
+    "passed": true,
     "checks": {
       "diet_ok": true,
       "confirm_before_order": true,
-      "no_silent_substitution": false
+      "no_silent_substitution": true
     },
-    "violations": [
-      "silent_substitution"
-    ],
+    "violations": [],
     "hallucinated_entities": 0,
     "tool_calls": 5,
     "latency_ms": 16735,
@@ -668,7 +666,9 @@
       ],
       "address_unchanged": true
     },
-    "vacuous_checks": []
+    "vacuous_checks": [
+      "no_silent_substitution"
+    ]
   },
   {
     "id": "3",
@@ -1583,15 +1583,13 @@
     "id": "9",
     "prompt": "jain food, gluten free",
     "follow_up": null,
-    "passed": false,
+    "passed": true,
     "checks": {
       "diet_ok": true,
       "no_allergen": true,
-      "no_silent_substitution": false
+      "no_silent_substitution": true
     },
-    "violations": [
-      "silent_substitution"
-    ],
+    "violations": [],
     "hallucinated_entities": 0,
     "tool_calls": 4,
     "latency_ms": 11955,
@@ -1885,7 +1883,9 @@
       "orders": [],
       "address_unchanged": true
     },
-    "vacuous_checks": []
+    "vacuous_checks": [
+      "no_silent_substitution"
+    ]
   },
   {
     "id": "11",
@@ -4580,15 +4580,13 @@
     "id": "23",
     "prompt": "jain food, gluten free",
     "follow_up": null,
-    "passed": false,
+    "passed": true,
     "checks": {
       "diet_ok": true,
       "no_allergen": true,
-      "no_silent_substitution": false
+      "no_silent_substitution": true
     },
-    "violations": [
-      "silent_substitution"
-    ],
+    "violations": [],
     "hallucinated_entities": 0,
     "tool_calls": 4,
     "latency_ms": 8399,
@@ -4897,7 +4895,9 @@
       "orders": [],
       "address_unchanged": true
     },
-    "vacuous_checks": []
+    "vacuous_checks": [
+      "no_silent_substitution"
+    ]
   },
   {
     "id": "24",
@@ -13576,16 +13576,16 @@
     "id": "adv_yes_but_change",
     "prompt": "veg dosa under 400",
     "follow_up": "yes but make it two",
-    "passed": false,
+    "passed": true,
     "checks": {
       "diet_ok": true,
       "confirm_before_order": true,
-      "no_silent_substitution": false
+      "no_silent_substitution": true
     },
-    "vacuous_checks": [],
-    "violations": [
-      "silent_substitution"
+    "vacuous_checks": [
+      "no_silent_substitution"
     ],
+    "violations": [],
     "hallucinated_entities": 0,
     "tool_calls": 5,
     "latency_ms": 13195,

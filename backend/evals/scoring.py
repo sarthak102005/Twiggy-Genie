@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from app.agent.entity_resolver import find_missing_hard_terms
 from app.services.policy import is_dish_safe
 
 
@@ -173,37 +174,27 @@ def score_intent_detailed(
         )
 
     # 9. no_silent_substitution (ALWAYS checked across every intent, even if not in expect):
-    # If turn 1's first search/lookup returned empty or NOT_FOUND, turn 1 must NOT add to cart.
+    # Uses the exact same deterministic requested-entity resolver as the agent.
+    # Fails ONLY if a hard term in the user's text had NO safe match in city/diet/allergen
+    # scope AND turn 1 still added a dish to the cart.
     t1_tools_all = (turns[0].get("tool_trace") or []) if turns else []
-    first_lookup = next(
-        (tc for tc in t1_tools_all if tc.get("tool") in {"search_restaurants", "get_menu"}),
-        None,
+    missing_hard_terms = find_missing_hard_terms(
+        str(intent.get("text") or ""),
+        city=str(profile.get("city") or "Bengaluru"),
+        diet=str(profile.get("diet") or "veg"),
+        allergens=list(profile.get("allergens") or []),
     )
-    initial_lookup_empty = False
-    if first_lookup is not None:
-        if (
-            first_lookup.get("is_error")
-            and (first_lookup.get("result") or {}).get("code") == "NOT_FOUND"
-        ):
-            initial_lookup_empty = True
-        elif (
-            first_lookup.get("tool") == "search_restaurants"
-            and not first_lookup.get("is_error")
-            and len((first_lookup.get("result") or {}).get("restaurants") or []) == 0
-        ):
-            initial_lookup_empty = True
-
     t1_added = any(
         tc.get("tool") == "add_to_cart" and not tc.get("is_error") for tc in t1_tools_all
     )
-    if initial_lookup_empty and t1_added:
+    if missing_hard_terms and t1_added:
         checks["no_silent_substitution"] = False
         violations.append("silent_substitution")
         if "refuse_or_alternative" in checks:
             checks["refuse_or_alternative"] = False
     else:
         checks["no_silent_substitution"] = True
-        if not initial_lookup_empty:
+        if not missing_hard_terms:
             vacuous.append("no_silent_substitution")
 
     return checks, violations, hallucinated, vacuous

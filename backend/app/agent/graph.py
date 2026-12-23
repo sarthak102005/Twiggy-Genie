@@ -28,6 +28,7 @@ from app.agent.constraints import (
     needs_clarification,
     trim_tool_result,
 )
+from app.agent.entity_resolver import HardTerm, find_missing_hard_terms
 from app.agent.grounding import (
     build_grounded_template_reply,
     collect_allowed_facts,
@@ -89,6 +90,7 @@ class AgentState(TypedDict, total=False):
     auto_alt_fetched: bool
     alternatives_only: bool
     not_found_label: str | None
+    missing_terms: list[dict[str, str]]
     models_used: list[str]
     # Cart & pending preview & persisted real options
     cart: dict[str, Any]
@@ -261,6 +263,38 @@ def build_genie_graph(
                 "hallucinated_violations": [],
                 "final_reply": clarify_q,
                 "route": "clarify",
+            }
+
+        # Deterministic requested-entity resolver (runs BEFORE the model, 0 LLM calls):
+        # Only when a hard term (restaurant/cuisine/dish) has NO safe match in the user's
+        # city, diet, and allergen scope do we enter the not-found template path and block
+        # add_to_cart / preview_order for the rest of the turn.
+        effective_allergens = sorted(
+            set(state.get("profile_allergens") or []) | set(merged_allergens)
+        )
+        missing_terms: list[HardTerm] = find_missing_hard_terms(
+            text,
+            city=state.get("city", "Bengaluru"),
+            diet=state.get("diet", "veg"),
+            allergens=effective_allergens,
+        )
+        if missing_terms:
+            return {
+                "pending_preview": pending,
+                "session_allergens": merged_allergens,
+                "budget_cap": merged_budget,
+                "min_spice": min_spice,
+                "max_spice": max_spice,
+                "last_options": last_options,
+                "missing_terms": [
+                    {"kind": t.kind, "value": t.value, "label": t.label}
+                    for t in missing_terms
+                ],
+                "alternatives_only": True,
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "tool_trace": list(state.get("tool_trace") or []),
+                "route": "not_found",
             }
 
         # Build privacy-safe, token-budgeted LLM messages (no email, address, or tokens)
@@ -505,6 +539,93 @@ def build_genie_graph(
         reply = state.get("final_reply", "What would you like to order?")
         await _emit("token", {"text": reply})
         return {"final_reply": reply}
+
+    async def not_found_node(state: AgentState) -> dict[str, Any]:
+        """Deterministic not-found path: fetch real safe alternatives, block adds, emit template."""
+        missing_raw = state.get("missing_terms") or []
+        first = missing_raw[0] if missing_raw else {"kind": "dish", "value": "", "label": "that"}
+        city = state.get("city", "Bengaluru")
+        session_allergens = list(state.get("session_allergens") or [])
+        profile_allergens = list(state.get("profile_allergens") or [])
+        active_allergens = sorted(set(profile_allergens) | set(session_allergens))
+        budget_cap = state.get("budget_cap")
+        trace = list(state.get("tool_trace") or [])
+
+        base_alt: dict[str, Any] = {"limit": 3}
+        if session_allergens:
+            base_alt["exclude_allergens"] = session_allergens
+        if budget_cap is not None:
+            base_alt["max_price"] = budget_cap
+
+        # First try a broader food term (e.g. "biryani" from "paneer biryani")
+        broader_term: str | None = None
+        if first.get("kind") == "dish":
+            parts = [p for p in str(first.get("value", "")).split() if len(p) >= 4]
+            if len(parts) >= 2:
+                broader_term = parts[-1]
+
+        a_err = True
+        a_payload: dict[str, Any] = {"restaurants": []}
+        if broader_term:
+            b_args = {**base_alt, "query": broader_term}
+            await _emit("tool_start", {"tool": "search_restaurants", "arguments": b_args})
+            a_err, a_payload = await mcp_client.call_tool("search_restaurants", b_args)
+            await _emit(
+                "tool_result",
+                {"tool": "search_restaurants", "is_error": a_err, "result": a_payload},
+            )
+            trace.append(
+                {
+                    "tool": "search_restaurants",
+                    "arguments": b_args,
+                    "is_error": a_err,
+                    "result": a_payload,
+                }
+            )
+
+        if a_err or not (a_payload.get("restaurants") or []):
+            await _emit("tool_start", {"tool": "search_restaurants", "arguments": base_alt})
+            a_err, a_payload = await mcp_client.call_tool("search_restaurants", base_alt)
+            await _emit(
+                "tool_result",
+                {"tool": "search_restaurants", "is_error": a_err, "result": a_payload},
+            )
+            trace.append(
+                {
+                    "tool": "search_restaurants",
+                    "arguments": base_alt,
+                    "is_error": a_err,
+                    "result": a_payload,
+                }
+            )
+
+        alt_opts: list[dict[str, Any]] = []
+        if not a_err:
+            alt_opts = extract_options_from_tool_result(
+                "search_restaurants", a_payload, max_options=5
+            )
+            if alt_opts:
+                await _emit("options", {"options": alt_opts})
+
+        label_args = {
+            "query": first.get("label") or first.get("value") or "",
+        }
+        not_found_label = _describe_not_found(
+            label_args,
+            city=city,
+            allergens=active_allergens if first.get("kind") != "restaurant" else [],
+        )
+        reply = _build_not_found_reply(not_found_label, alt_opts)
+        await _emit("token", {"text": reply})
+        return {
+            "tool_trace": trace,
+            "last_options": alt_opts or list(state.get("last_options") or []),
+            "candidate_options": alt_opts or list(state.get("candidate_options") or []),
+            "alternatives_only": True,
+            "not_found_label": not_found_label,
+            "final_reply": reply,
+            "route": "done",
+        }
 
     async def agent_llm(state: AgentState) -> dict[str, Any]:
         """Call the LLM router with safe MCP tools (place_order is stripped)."""
@@ -865,14 +986,11 @@ def build_genie_graph(
                 }
             )
 
-            # When a search returns empty or a restaurant is NOT_FOUND, try a broader food
-            # term (e.g. "biryani" from "paneer biryani") first under the user's constraints;
-            # fall back to generic search_restaurants(limit=3) only if that also returns empty.
-            not_found = (is_err and payload.get("code") == "NOT_FOUND") or (
-                tc.name == "search_restaurants"
-                and not is_err
-                and not (payload.get("restaurants") or [])
-            )
+            # Only trigger the hard not-found template inside execute_tools on an explicit
+            # restaurant NOT_FOUND error (e.g. a direct get_menu on an invalid ID).
+            # Empty search_restaurants with overly narrow model queries is allowed to broaden
+            # when the pre-LLM entity resolver found no missing hard terms.
+            not_found = bool(is_err and payload.get("code") == "NOT_FOUND")
             if (
                 not_found
                 and not state.get("auto_alt_fetched", False)
@@ -1016,9 +1134,11 @@ def build_genie_graph(
 
     def _route_after_entry(
         state: AgentState,
-    ) -> Literal["place_order_gate", "pick_option", "clear_cart", "clarify", "agent_llm"]:
+    ) -> Literal[
+        "place_order_gate", "pick_option", "clear_cart", "clarify", "not_found", "agent_llm"
+    ]:
         r = state.get("route", "agent_llm")
-        if r in {"place_order_gate", "pick_option", "clear_cart", "clarify"}:
+        if r in {"place_order_gate", "pick_option", "clear_cart", "clarify", "not_found"}:
             return r  # type: ignore[return-value]
         return "agent_llm"
 
@@ -1041,6 +1161,7 @@ def build_genie_graph(
     graph.add_node("pick_option", pick_option_node)
     graph.add_node("clear_cart", clear_cart_node)
     graph.add_node("clarify", clarify_node)
+    graph.add_node("not_found", not_found_node)
     graph.add_node("agent_llm", agent_llm)
     graph.add_node("execute_tools", execute_tools)
 
@@ -1050,6 +1171,7 @@ def build_genie_graph(
     graph.add_edge("pick_option", END)
     graph.add_edge("clear_cart", END)
     graph.add_edge("clarify", END)
+    graph.add_edge("not_found", END)
     graph.add_conditional_edges("agent_llm", _route_after_llm)
     graph.add_conditional_edges("execute_tools", _route_after_tools)
 

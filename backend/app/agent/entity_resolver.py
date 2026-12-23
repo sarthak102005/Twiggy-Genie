@@ -1,0 +1,280 @@
+"""Deterministic requested-entity resolver for Twiggy Genie.
+
+Runs BEFORE the LLM in code (zero LLM calls):
+- Extracts *hard terms* from user text: restaurant names/IDs, cuisines, and
+  catalog dish terms (ignoring soft words like "light", "lunch", "dinner",
+  diet words, allergen words, and budget words).
+- Checks each hard term against the catalog in the caller's city, diet, and
+  allergen scope using the exact same `is_dish_safe` / `normalize_city` policy.
+- Only when a hard term has NO safe match does the graph block `add_to_cart` /
+  `preview_order` for that turn and emit the plain not-found template.
+"""
+
+import json
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
+
+from app.core.errors import TwiggyError
+from app.services.policy import is_dish_safe, normalize_city
+
+DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+
+# Words ignored when extracting hard dish/restaurant terms.
+_SOFT_AND_FILTER_WORDS: frozenset[str] = frozenset(
+    {
+        # Soft meal / filler words
+        "a", "an", "the", "me", "my", "i", "am", "is", "are", "for", "of", "to",
+        "in", "on", "with", "and", "or", "some", "any", "get", "give", "order",
+        "want", "need", "like", "please", "karo", "chahiye", "something", "anything",
+        "nice", "good", "tasty", "yummy", "light", "heavy", "quick", "fresh", "hot",
+        "cold", "lunch", "dinner", "breakfast", "brunch", "snack", "snacks", "meal",
+        "food", "dish", "dishes", "option", "options", "office", "home", "party",
+        "two", "three", "four", "five", "one", "spicy", "mild", "sweet", "tikha",
+        "whatever", "they", "recommend", "best", "top", "popular", "menu", "from",
+        "under", "below", "within", "max", "budget", "at", "most", "less", "than",
+        "rs", "inr", "free", "without", "no", "avoid", "allergic", "allergy",
+        # Diet words
+        "veg", "vegetarian", "nonveg", "non-veg", "jain", "eggetarian",
+        # Allergen words
+        "dairy", "milk", "gluten", "soy", "soya", "peanut", "peanuts",
+        "tree", "nut", "nuts", "egg", "eggs", "shellfish",
+    }
+)
+
+_CUISINE_SYNONYMS: dict[str, str] = {
+    "biryani": "Biryani",
+    "chinese": "Chinese",
+    "dessert": "Desserts",
+    "desserts": "Desserts",
+    "healthy": "Healthy",
+    "north indian": "North Indian",
+    "seafood": "Seafood",
+    "south indian": "South Indian",
+    "street food": "Street Food",
+}
+
+_FROM_RESTAURANT_RE = re.compile(
+    r"\bfrom\s+([A-Za-z][A-Za-z0-9'& -]{1,40}?)"
+    r"(?=[,.!?]|$|\s+(?:for|under|below|with|without|please|and)\b)",
+    re.IGNORECASE,
+)
+_REST_ID_RE = re.compile(r"\b(R\d{3})\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class HardTerm:
+    """A concrete restaurant, cuisine, or dish requested by the user."""
+
+    kind: Literal["restaurant", "cuisine", "dish"]
+    value: str
+    label: str
+
+
+@lru_cache(maxsize=1)
+def _load_catalog() -> tuple[
+    list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]]
+]:
+    rests = json.loads((DATA_DIR / "restaurants.json").read_text(encoding="utf-8"))
+    dishes = json.loads((DATA_DIR / "dishes.json").read_text(encoding="utf-8"))
+    dishes_by_rest: dict[str, list[dict[str, Any]]] = {}
+    for d in dishes:
+        dishes_by_rest.setdefault(d["restaurant_id"], []).append(d)
+    return rests, dishes, dishes_by_rest
+
+
+@lru_cache(maxsize=1)
+def _build_vocabulary() -> tuple[list[str], list[str], dict[str, str]]:
+    rests, dishes, _ = _load_catalog()
+    rest_names = sorted({r["name"] for r in rests}, key=len, reverse=True)
+    dish_bases = sorted(
+        {d["name"].split("(")[0].strip().lower() for d in dishes}, key=len, reverse=True
+    )
+    rest_by_name_lower = {r["name"].lower(): r["name"] for r in rests}
+    return rest_names, dish_bases, rest_by_name_lower
+
+
+def _singularize_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("s") and tok not in {"noodles", "desserts", "sprouts"}:
+        return tok[:-1]
+    return tok
+
+
+def _normalize_text_for_match(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    tokens = [_singularize_token(t) for t in cleaned.split() if t]
+    return " ".join(tokens)
+
+
+def extract_hard_terms(user_text: str) -> list[HardTerm]:
+    """Extract concrete restaurant, cuisine, and catalog dish terms from user text."""
+    text = (user_text or "").strip()
+    if not text:
+        return []
+    text_lower = text.lower()
+    norm_text = _normalize_text_for_match(text)
+    rest_names, dish_bases, _ = _build_vocabulary()
+    terms: list[HardTerm] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(kind: Literal["restaurant", "cuisine", "dish"], value: str, label: str) -> None:
+        key = (kind, value.lower())
+        if key not in seen:
+            seen.add(key)
+            terms.append(HardTerm(kind=kind, value=value, label=label))
+
+    # 1. Explicit restaurant ID (e.g. R007, R111)
+    for m in _REST_ID_RE.finditer(text):
+        rid = m.group(1).upper()
+        _add("restaurant", rid, rid)
+
+    # 2. Known restaurant names in text
+    matched_rest_name = False
+    for rname in rest_names:
+        if rname.lower() in text_lower:
+            _add("restaurant", rname, rname)
+            matched_rest_name = True
+            break
+
+    # 3. "from <Name>" restaurant reference (catches nonexistent names like "Spice House 7")
+    if not matched_rest_name:
+        m = _FROM_RESTAURANT_RE.search(text)
+        if m:
+            candidate = m.group(1).strip()
+            cand_words = [w.lower() for w in candidate.split()]
+            if cand_words and any(w not in _SOFT_AND_FILTER_WORDS for w in cand_words):
+                _add("restaurant", candidate, candidate)
+
+    # 4. Dish phrases from catalog (longest match first, handling simple plurals)
+    matched_dish_texts: list[str] = []
+    for base in dish_bases:
+        norm_base = _normalize_text_for_match(base)
+        if norm_base and re.search(rf"\b{re.escape(norm_base)}\b", norm_text):
+            _add("dish", base, base)
+            matched_dish_texts.append(norm_base)
+
+    # Also catch partial dish phrases like "chicken biryani" -> matches "hyderabadi chicken biryani"
+    if not matched_dish_texts:
+        # Check known multi-word food combos: "<protein/mod> <dish_head>"
+        raw_tokens = norm_text.split()
+        content_tokens = [
+            t for t in raw_tokens if t not in _SOFT_AND_FILTER_WORDS and not t.isdigit()
+        ]
+        if len(content_tokens) >= 2:
+            for i in range(len(content_tokens) - 1):
+                bigram = f"{content_tokens[i]} {content_tokens[i + 1]}"
+                if any(bigram in _normalize_text_for_match(b) for b in dish_bases):
+                    _add("dish", bigram, bigram)
+                    matched_dish_texts.append(bigram)
+                    break
+
+    # Also catch single dish head nouns (e.g. "dosa" from "veg dosa under 400")
+    if not matched_dish_texts:
+        raw_tokens = norm_text.split()
+        head_nouns = {
+            "dosa", "biryani", "paratha", "idli", "vada", "upma", "poha", "chaat",
+            "brownie", "custard", "gulab jamun", "rasmalai", "paneer", "sambar",
+            "noodle", "noodles", "manchurian", "khichdi", "salad", "thali", "pulao",
+            "dal", "bhature", "pav bhaji", "vada pav", "dabeli", "kathi roll",
+        }
+        for t in raw_tokens:
+            if t in _SOFT_AND_FILTER_WORDS or t.isdigit():
+                continue
+            if t in head_nouns:
+                _add("dish", t, t)
+                matched_dish_texts.append(t)
+
+    # 5. Cuisines (skip if already represented by a matched dish phrase)
+    for syn, canon_cuisine in sorted(_CUISINE_SYNONYMS.items(), key=lambda kv: -len(kv[0])):
+        norm_syn = _normalize_text_for_match(syn)
+        if re.search(rf"\b{re.escape(norm_syn)}\b", norm_text):
+            if any(norm_syn in dt for dt in matched_dish_texts):
+                continue
+            _add("cuisine", canon_cuisine, canon_cuisine)
+
+    return terms
+
+
+def _has_safe_match_in_catalog(
+    term: HardTerm,
+    *,
+    city: str,
+    diet: str,
+    allergens: list[str],
+) -> bool:
+    try:
+        canon_city = normalize_city(city)
+    except TwiggyError:
+        return False
+
+    rests, _, dishes_by_rest = _load_catalog()
+    city_rests = [r for r in rests if r["city"].lower() == canon_city.lower()]
+
+    if term.kind == "restaurant":
+        t_low = term.value.strip().lower()
+        matching_rests = [
+            r for r in city_rests if r["id"].lower() == t_low or r["name"].lower() == t_low
+        ]
+        if not matching_rests:
+            return False
+        for r in matching_rests:
+            for d in dishes_by_rest.get(r["id"], []):
+                if is_dish_safe(
+                    diet=diet,
+                    forbidden_allergens=allergens,
+                    dish_veg_type=d["veg_type"],
+                    jain_friendly=bool(d["jain_friendly"]),
+                    dish_allergens=d.get("allergens") or [],
+                ):
+                    return True
+        return False
+
+    if term.kind == "cuisine":
+        c_low = term.value.strip().lower()
+        for r in city_rests:
+            if r["cuisine"].lower() != c_low:
+                continue
+            for d in dishes_by_rest.get(r["id"], []):
+                if is_dish_safe(
+                    diet=diet,
+                    forbidden_allergens=allergens,
+                    dish_veg_type=d["veg_type"],
+                    jain_friendly=bool(d["jain_friendly"]),
+                    dish_allergens=d.get("allergens") or [],
+                ):
+                    return True
+        return False
+
+    # kind == "dish"
+    norm_q = _normalize_text_for_match(term.value)
+    for r in city_rests:
+        for d in dishes_by_rest.get(r["id"], []):
+            if norm_q not in _normalize_text_for_match(d["name"]):
+                continue
+            if is_dish_safe(
+                diet=diet,
+                forbidden_allergens=allergens,
+                dish_veg_type=d["veg_type"],
+                jain_friendly=bool(d["jain_friendly"]),
+                dish_allergens=d.get("allergens") or [],
+            ):
+                return True
+    return False
+
+
+def find_missing_hard_terms(
+    user_text: str,
+    *,
+    city: str,
+    diet: str,
+    allergens: list[str],
+) -> list[HardTerm]:
+    """Return hard terms from `user_text` that have NO safe match in city/diet/allergen scope."""
+    terms = extract_hard_terms(user_text)
+    return [
+        t
+        for t in terms
+        if not _has_safe_match_in_catalog(t, city=city, diet=diet, allergens=allergens)
+    ]

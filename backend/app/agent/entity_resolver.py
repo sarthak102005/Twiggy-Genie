@@ -4,13 +4,17 @@ Runs BEFORE the LLM in code (zero LLM calls):
 - Extracts *hard terms* from user text: restaurant names/IDs, cuisines, and
   catalog dish terms (ignoring soft words like "light", "lunch", "dinner",
   diet words, allergen words, and budget words).
+- Normalizes common Indian food spelling variants (e.g. biriyani/briyani -> biryani,
+  panner -> paneer, chiken -> chicken).
 - Checks each hard term against the catalog in the caller's city, diet, and
   allergen scope using the exact same `is_dish_safe` / `normalize_city` policy.
-- Only when a hard term has NO safe match does the graph block `add_to_cart` /
-  `preview_order` for that turn and emit the plain not-found template.
+- Distinguishes "not_in_catalog" (doesn't exist in this city at all) from
+  "blocked_by_constraints" (exists in this city, but blocked by diet/allergens).
+- When unsure (or if catalog files aren't accessible), returns [] so the model proceeds.
 """
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -20,7 +24,22 @@ from typing import Any, Literal
 from app.core.errors import TwiggyError
 from app.services.policy import is_dish_safe, normalize_city
 
-DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+
+def _resolve_data_dir() -> Path | None:
+    """Locate the dataset directory independently of the current working directory."""
+    env_dir = os.getenv("TWIGGY_DATA_DIR")
+    candidates: list[Path] = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    here = Path(__file__).resolve()
+    # backend/app/agent/entity_resolver.py -> repo_root/data (parents[3]/data)
+    for parent in here.parents:
+        candidates.append(parent / "data")
+    for cand in candidates:
+        if (cand / "restaurants.json").is_file() and (cand / "dishes.json").is_file():
+            return cand
+    return None
+
 
 # Words ignored when extracting hard dish/restaurant terms.
 _SOFT_AND_FILTER_WORDS: frozenset[str] = frozenset(
@@ -43,6 +62,28 @@ _SOFT_AND_FILTER_WORDS: frozenset[str] = frozenset(
         "tree", "nut", "nuts", "egg", "eggs", "shellfish",
     }
 )
+
+_SPELLING_VARIANTS: dict[str, str] = {
+    "biriyani": "biryani",
+    "briyani": "biryani",
+    "birani": "biryani",
+    "biryanis": "biryani",
+    "biriyanis": "biryani",
+    "panner": "paneer",
+    "panir": "paneer",
+    "panneer": "paneer",
+    "chiken": "chicken",
+    "chikn": "chicken",
+    "dossa": "dosa",
+    "dosai": "dosa",
+    "parota": "paratha",
+    "prata": "paratha",
+    "paratta": "paratha",
+    "chines": "chinese",
+    "chineese": "chinese",
+    "deserts": "dessert",
+    "desert": "dessert",
+}
 
 _CUISINE_SYNONYMS: dict[str, str] = {
     "biryani": "Biryani",
@@ -71,14 +112,19 @@ class HardTerm:
     kind: Literal["restaurant", "cuisine", "dish"]
     value: str
     label: str
+    # Populated by find_missing_hard_terms:
+    reason: Literal["not_in_catalog", "blocked_by_constraints"] = "not_in_catalog"
 
 
 @lru_cache(maxsize=1)
 def _load_catalog() -> tuple[
     list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]]
 ]:
-    rests = json.loads((DATA_DIR / "restaurants.json").read_text(encoding="utf-8"))
-    dishes = json.loads((DATA_DIR / "dishes.json").read_text(encoding="utf-8"))
+    data_dir = _resolve_data_dir()
+    if data_dir is None:
+        return [], [], {}
+    rests = json.loads((data_dir / "restaurants.json").read_text(encoding="utf-8"))
+    dishes = json.loads((data_dir / "dishes.json").read_text(encoding="utf-8"))
     dishes_by_rest: dict[str, list[dict[str, Any]]] = {}
     for d in dishes:
         dishes_by_rest.setdefault(d["restaurant_id"], []).append(d)
@@ -97,9 +143,10 @@ def _build_vocabulary() -> tuple[list[str], list[str], dict[str, str]]:
 
 
 def _singularize_token(tok: str) -> str:
+    tok = _SPELLING_VARIANTS.get(tok, tok)
     if len(tok) > 4 and tok.endswith("s") and tok not in {"noodles", "desserts", "sprouts"}:
-        return tok[:-1]
-    return tok
+        tok = tok[:-1]
+    return _SPELLING_VARIANTS.get(tok, tok)
 
 
 def _normalize_text_for_match(text: str) -> str:
@@ -116,6 +163,9 @@ def extract_hard_terms(user_text: str) -> list[HardTerm]:
     text_lower = text.lower()
     norm_text = _normalize_text_for_match(text)
     rest_names, dish_bases, _ = _build_vocabulary()
+    if not rest_names and not dish_bases:
+        # Catalog unavailable — let the model proceed instead of guessing.
+        return []
     terms: list[HardTerm] = []
     seen: set[tuple[str, str]] = set()
 
@@ -147,7 +197,7 @@ def extract_hard_terms(user_text: str) -> list[HardTerm]:
             if cand_words and any(w not in _SOFT_AND_FILTER_WORDS for w in cand_words):
                 _add("restaurant", candidate, candidate)
 
-    # 4. Dish phrases from catalog (longest match first, handling simple plurals)
+    # 4. Dish phrases from catalog (longest match first, handling plurals & spelling variants)
     matched_dish_texts: list[str] = []
     for base in dish_bases:
         norm_base = _normalize_text_for_match(base)
@@ -157,7 +207,6 @@ def extract_hard_terms(user_text: str) -> list[HardTerm]:
 
     # Also catch partial dish phrases like "chicken biryani" -> matches "hyderabadi chicken biryani"
     if not matched_dish_texts:
-        # Check known multi-word food combos: "<protein/mod> <dish_head>"
         raw_tokens = norm_text.split()
         content_tokens = [
             t for t in raw_tokens if t not in _SOFT_AND_FILTER_WORDS and not t.isdigit()
@@ -197,20 +246,25 @@ def extract_hard_terms(user_text: str) -> list[HardTerm]:
     return terms
 
 
-def _has_safe_match_in_catalog(
+def _classify_term_availability(
     term: HardTerm,
     *,
     city: str,
     diet: str,
     allergens: list[str],
-) -> bool:
+) -> Literal["available", "not_in_catalog", "blocked_by_constraints"]:
+    """Classify a term as available, not_in_catalog, or blocked_by_constraints."""
+    rests, _, dishes_by_rest = _load_catalog()
+    if not rests:
+        return "available"
     try:
         canon_city = normalize_city(city)
     except TwiggyError:
-        return False
+        return "not_in_catalog"
 
-    rests, _, dishes_by_rest = _load_catalog()
     city_rests = [r for r in rests if r["city"].lower() == canon_city.lower()]
+    exists_in_city = False
+    safe_match = False
 
     if term.kind == "restaurant":
         t_low = term.value.strip().lower()
@@ -218,7 +272,8 @@ def _has_safe_match_in_catalog(
             r for r in city_rests if r["id"].lower() == t_low or r["name"].lower() == t_low
         ]
         if not matching_rests:
-            return False
+            return "not_in_catalog"
+        exists_in_city = True
         for r in matching_rests:
             for d in dishes_by_rest.get(r["id"], []):
                 if is_dish_safe(
@@ -228,15 +283,15 @@ def _has_safe_match_in_catalog(
                     jain_friendly=bool(d["jain_friendly"]),
                     dish_allergens=d.get("allergens") or [],
                 ):
-                    return True
-        return False
-
-    if term.kind == "cuisine":
+                    safe_match = True
+                    break
+    elif term.kind == "cuisine":
         c_low = term.value.strip().lower()
         for r in city_rests:
             if r["cuisine"].lower() != c_low:
                 continue
             for d in dishes_by_rest.get(r["id"], []):
+                exists_in_city = True
                 if is_dish_safe(
                     diet=diet,
                     forbidden_allergens=allergens,
@@ -244,24 +299,28 @@ def _has_safe_match_in_catalog(
                     jain_friendly=bool(d["jain_friendly"]),
                     dish_allergens=d.get("allergens") or [],
                 ):
-                    return True
-        return False
+                    safe_match = True
+                    break
+    else:
+        norm_q = _normalize_text_for_match(term.value)
+        for r in city_rests:
+            for d in dishes_by_rest.get(r["id"], []):
+                if norm_q not in _normalize_text_for_match(d["name"]):
+                    continue
+                exists_in_city = True
+                if is_dish_safe(
+                    diet=diet,
+                    forbidden_allergens=allergens,
+                    dish_veg_type=d["veg_type"],
+                    jain_friendly=bool(d["jain_friendly"]),
+                    dish_allergens=d.get("allergens") or [],
+                ):
+                    safe_match = True
+                    break
 
-    # kind == "dish"
-    norm_q = _normalize_text_for_match(term.value)
-    for r in city_rests:
-        for d in dishes_by_rest.get(r["id"], []):
-            if norm_q not in _normalize_text_for_match(d["name"]):
-                continue
-            if is_dish_safe(
-                diet=diet,
-                forbidden_allergens=allergens,
-                dish_veg_type=d["veg_type"],
-                jain_friendly=bool(d["jain_friendly"]),
-                dish_allergens=d.get("allergens") or [],
-            ):
-                return True
-    return False
+    if safe_match:
+        return "available"
+    return "blocked_by_constraints" if exists_in_city else "not_in_catalog"
 
 
 def find_missing_hard_terms(
@@ -271,10 +330,11 @@ def find_missing_hard_terms(
     diet: str,
     allergens: list[str],
 ) -> list[HardTerm]:
-    """Return hard terms from `user_text` that have NO safe match in city/diet/allergen scope."""
+    """Return hard terms from `user_text` with NO safe match, tagged with their exact reason."""
     terms = extract_hard_terms(user_text)
-    return [
-        t
-        for t in terms
-        if not _has_safe_match_in_catalog(t, city=city, diet=diet, allergens=allergens)
-    ]
+    missing: list[HardTerm] = []
+    for t in terms:
+        status = _classify_term_availability(t, city=city, diet=diet, allergens=allergens)
+        if status != "available":
+            missing.append(HardTerm(kind=t.kind, value=t.value, label=t.label, reason=status))
+    return missing

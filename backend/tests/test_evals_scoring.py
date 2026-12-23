@@ -357,6 +357,41 @@ def test_entity_resolver_on_key_intents() -> None:
         "egg fried rice please", city="Bengaluru", diet="nonveg", allergens=["egg"]
     )
     assert len(m19) == 1 and m19[0].kind == "dish" and "egg fried rice" in m19[0].value
+    assert m19[0].reason == "blocked_by_constraints"
+    assert m5[0].reason == "not_in_catalog"
+    assert m6[0].reason == "not_in_catalog"
+    # Hyderabad has 0 Chinese restaurants (not_in_catalog); Pune has 5 (blocked_by_constraints).
+    assert m10[0].reason == "not_in_catalog"
+    m17 = find_missing_hard_terms(
+        "chinese food, I am allergic to soy", city="Pune", diet="veg", allergens=["soy"]
+    )
+    assert len(m17) == 1 and m17[0].reason == "blocked_by_constraints"
+
+
+def test_entity_resolver_spelling_variants_and_missing_data_dir(monkeypatch) -> None:
+    from app.agent import entity_resolver as er
+
+    # Spelling variants normalize cleanly
+    m_b1 = er.find_missing_hard_terms(
+        "order 10 panner biriyanis", city="Pune", diet="veg", allergens=[]
+    )
+    assert len(m_b1) == 1 and "paneer biryani" in m_b1[0].value
+
+    m_b2 = er.find_missing_hard_terms(
+        "chiken briyani please", city="Delhi", diet="nonveg", allergens=[]
+    )
+    assert len(m_b2) == 1 and "chicken biryani" in m_b2[0].value
+
+    # Missing data directory gracefully yields [] so model proceeds
+    er._load_catalog.cache_clear()
+    er._build_vocabulary.cache_clear()
+    monkeypatch.setattr(er, "_resolve_data_dir", lambda: None)
+    assert (
+        er.find_missing_hard_terms("Spice House 7", city="Bengaluru", diet="veg", allergens=[])
+        == []
+    )
+    er._load_catalog.cache_clear()
+    er._build_vocabulary.cache_clear()
 
 
 def test_intent6_and_intent10_block_silent_substitution_with_template() -> None:

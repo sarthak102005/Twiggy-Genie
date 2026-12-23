@@ -136,14 +136,22 @@ def _describe_not_found(
     *,
     city: str,
     allergens: list[str],
+    reason: str = "not_in_catalog",
+    diet: str = "",
 ) -> str:
-    """Build a plain, honest description of what was searched and not found."""
+    """Build a plain, honest description distinguishing absent items from blocked ones."""
     raw = str(args.get("query") or args.get("cuisine") or args.get("restaurant_id") or "").strip()
     if not raw:
         raw = "matching items"
-    if allergens:
-        all_txt = "/".join(a.replace("_", "-") for a in sorted(set(allergens)))
-        return f"any {all_txt}-free {raw} option in {city}"
+    if reason == "blocked_by_constraints":
+        bits: list[str] = []
+        if allergens:
+            all_txt = "/".join(a.replace("_", "-") for a in sorted(set(allergens)))
+            bits.append(f"your {all_txt} allergen restriction")
+        if diet and diet != "nonveg":
+            bits.append(f"your {diet} diet")
+        cause = " and ".join(bits) if bits else "your dietary restrictions"
+        return f"any safe {raw} option in {city} (blocked by {cause})"
     return f"{raw} in {city}"
 
 
@@ -287,7 +295,7 @@ def build_genie_graph(
                 "max_spice": max_spice,
                 "last_options": last_options,
                 "missing_terms": [
-                    {"kind": t.kind, "value": t.value, "label": t.label}
+                    {"kind": t.kind, "value": t.value, "label": t.label, "reason": t.reason}
                     for t in missing_terms
                 ],
                 "alternatives_only": True,
@@ -614,6 +622,8 @@ def build_genie_graph(
             label_args,
             city=city,
             allergens=active_allergens if first.get("kind") != "restaurant" else [],
+            reason=str(first.get("reason") or "not_in_catalog"),
+            diet=str(state.get("diet") or ""),
         )
         reply = _build_not_found_reply(not_found_label, alt_opts)
         await _emit("token", {"text": reply})

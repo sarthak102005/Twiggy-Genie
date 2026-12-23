@@ -363,8 +363,8 @@ def test_deterministic_pick_over_budget_cap_returns_over_budget_cap() -> None:
         )
     )
     assert mcp.calls == [("add_to_cart", {"dish_id": "D9001", "quantity": 1, "budget_cap": 300})]
-    assert "OVER_BUDGET_CAP" in state["final_reply"]
-    assert "300" in state["final_reply"]
+    assert "above your budget limit" in state["final_reply"].lower()
+    assert state["tool_trace"][0]["result"]["code"] == "OVER_BUDGET_CAP"
 
 
 def test_options_sse_emitted_from_search_result_and_tables_stripped() -> None:

@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=2000)
     confirm: bool = False
+    confirmation_id: str | None = None
 
 
 def _get_or_create_session(db: Session, user_id: str) -> ChatSession:
@@ -50,6 +51,7 @@ def _load_session_context(
 ) -> tuple[
     list[dict[str, str]],
     dict[str, Any] | None,
+    str | None,
     list[dict[str, Any]],
     int | None,
     list[str],
@@ -65,6 +67,7 @@ def _load_session_context(
         if m.role in {"user", "assistant"}
     ]
     pending_preview: dict[str, Any] | None = None
+    shown_confirmation_id: str | None = None
     seen_preview = False
     last_options: list[dict[str, Any]] = []
     budget_cap: int | None = None
@@ -76,6 +79,7 @@ def _load_session_context(
             continue
         if not seen_preview and "pending_preview" in cj:
             pending_preview = cj["pending_preview"]
+            shown_confirmation_id = cj.get("shown_confirmation_id")
             seen_preview = True
         if not last_options and cj.get("last_options"):
             last_options = list(cj["last_options"])
@@ -84,7 +88,14 @@ def _load_session_context(
             seen_budget = True
         if not session_allergens and cj.get("session_allergens"):
             session_allergens = list(cj["session_allergens"])
-    return history, pending_preview, last_options, budget_cap, session_allergens
+    return (
+        history,
+        pending_preview,
+        shown_confirmation_id,
+        last_options,
+        budget_cap,
+        session_allergens,
+    )
 
 
 @router.get("/history")
@@ -132,6 +143,7 @@ async def chat_stream(
     (
         history,
         pending_preview,
+        shown_confirmation_id,
         last_options,
         persisted_budget_cap,
         persisted_allergens,
@@ -188,6 +200,8 @@ async def chat_stream(
         "budget_cap": effective_budget_cap,
         "cart": cart_snapshot,
         "pending_preview": pending_preview,
+        "shown_confirmation_id": shown_confirmation_id,
+        "requested_confirmation_id": payload.confirmation_id,
         "last_options": last_options,
         "tool_trace": [],
     }
@@ -220,6 +234,10 @@ async def chat_stream(
                         tool_trace=final_state.get("tool_trace") or None,
                         constraints_json={
                             "pending_preview": final_state.get("pending_preview"),
+                            "shown_confirmation_id": final_state.get("shown_confirmation_id")
+                            or (
+                                (final_state.get("pending_preview") or {}).get("confirmation_id")
+                            ),
                             "last_options": final_state.get("last_options") or [],
                             "session_allergens": final_state.get("session_allergens") or [],
                             "budget_cap": final_state.get("budget_cap"),

@@ -83,7 +83,7 @@ export interface SSEEvent {
 
 /** Stream POST /api/chat SSE events using fetch + ReadableStream. */
 export async function streamChat(
-  body: { message: string; confirm?: boolean },
+  body: { message: string; confirm?: boolean; confirmation_id?: string },
   onEvent: (ev: SSEEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {

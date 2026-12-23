@@ -31,12 +31,31 @@ function renderSafeMarkdown(text: string): ReactNode {
   });
 }
 
+const FRIENDLY_ERRORS: Record<string, string> = {
+  ALLERGEN_BLOCKED: "That item contains an allergen you avoid.",
+  DIET_BLOCKED: "That item doesn't match your dietary preference.",
+  OVER_BUDGET_CAP: "That total is above your budget limit.",
+  RESTAURANT_CLOSED: "That restaurant is currently closed.",
+  DIFFERENT_RESTAURANT: "Your cart already has items from another restaurant.",
+  EMPTY_CART: "Your cart is empty right now.",
+  HIGH_VALUE_ACK_REQUIRED: "This order is above ₹2,000. Please confirm the amount first.",
+  CONFIRMATION_INVALID:
+    "That order summary is no longer valid. Please review the updated total and confirm again.",
+  CONFIRMATION_EXPIRED:
+    "That order summary expired. Please review the updated total and confirm again.",
+  CART_CHANGED: "Your cart changed, please review the new total.",
+  NOT_CANCELLABLE: "This order is already being prepared and can no longer be cancelled.",
+  NOT_FOUND: "We couldn't find that item or order.",
+  INVALID_INPUT: "Please check your selection and try again.",
+};
+
 function formatFriendlyError(err: unknown): string {
   if (err instanceof ApiError) {
-    if (err.code === "OVER_BUDGET_CAP") return `Over your budget cap: ${err.message}`;
-    if (err.code === "ALLERGEN_BLOCKED") return `Allergen blocked: ${err.message}`;
-    if (err.code === "RESTAURANT_CLOSED") return `Restaurant closed: ${err.message}`;
-    return err.message;
+    if (err.code && FRIENDLY_ERRORS[err.code]) return FRIENDLY_ERRORS[err.code];
+    if (err.message && !err.message.includes("preview_order") && !err.message.includes("add_to_cart")) {
+      return err.message;
+    }
+    return "Something went wrong. Please review your cart and try again.";
   }
   return err instanceof Error ? err.message : "Something went wrong.";
 }
@@ -45,7 +64,13 @@ function isDefaultAddress(addr: string): boolean {
   return /^default address|^eval address/i.test(addr.trim());
 }
 
-export function ChatScreen({ profile }: { profile: Profile }) {
+export function ChatScreen({
+  profile,
+  onOpenProfile,
+}: {
+  profile: Profile;
+  onOpenProfile?: () => void;
+}) {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -54,6 +79,7 @@ export function ChatScreen({ profile }: { profile: Profile }) {
   const [highValueTotal, setHighValueTotal] = useState<number | null>(null);
   const [updatingCart, setUpdatingCart] = useState(false);
   const [cartError, setCartError] = useState<string | null>(null);
+  const [addrNoticeDismissed, setAddrNoticeDismissed] = useState(false);
   const [noLlmMode, setNoLlmMode] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -125,7 +151,10 @@ export function ChatScreen({ profile }: { profile: Profile }) {
     }
   };
 
-  const send = async (text: string, opts?: { confirm?: boolean; label?: string }) => {
+  const send = async (
+    text: string,
+    opts?: { confirm?: boolean; label?: string; confirmationId?: string },
+  ) => {
     if (streaming) return;
     const display = opts?.label ?? text;
     if (!display && !opts?.confirm) return;
@@ -152,7 +181,9 @@ export function ChatScreen({ profile }: { profile: Profile }) {
     ]);
 
     try {
-      await streamChat({ message: text, confirm: opts?.confirm }, ({ event, data }) => {
+      await streamChat(
+        { message: text, confirm: opts?.confirm, confirmation_id: opts?.confirmationId },
+        ({ event, data }) => {
         if (event === "token") {
           reply += String(data.text ?? "");
           setMessages((prev) =>
@@ -208,12 +239,19 @@ export function ChatScreen({ profile }: { profile: Profile }) {
           );
         } else if (event === "error") {
           const code = String(data.code ?? "");
-          const msg = String(data.message ?? code ?? "Tool error");
+          const friendly =
+            FRIENDLY_ERRORS[code] ??
+            (typeof data.message === "string" &&
+            !data.message.includes("preview_order") &&
+            !data.message.includes("add_to_cart")
+              ? data.message
+              : "Something went wrong. Please review your cart and try again.");
           if (code === "HIGH_VALUE_ACK_REQUIRED") {
-            const m = msg.match(/₹(\d+)/);
+            const raw = String(data.message ?? "");
+            const m = raw.match(/₹(\d+)/);
             setHighValueTotal(m ? Number(m[1]) : (cart?.total ?? 2001));
           } else {
-            setChatError(msg);
+            setChatError(friendly);
           }
         } else if (event === "done") {
           if (data.no_llm_mode) {
@@ -355,11 +393,29 @@ export function ChatScreen({ profile }: { profile: Profile }) {
             </div>
           ))}
 
-          {defaultAddr && (preview || highValueTotal !== null) && (
-            <p className="text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2">
-              Warning: you are ordering to the default placeholder address (
-              <strong>{profile.address_text}</strong>). Update it in the Profile tab if needed.
-            </p>
+          {defaultAddr && !addrNoticeDismissed && (
+            <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+              <span>
+                Using default delivery address.{" "}
+                {onOpenProfile && (
+                  <button
+                    type="button"
+                    onClick={onOpenProfile}
+                    className="underline font-semibold hover:text-amber-950"
+                  >
+                    Update in Profile
+                  </button>
+                )}
+              </span>
+              <button
+                type="button"
+                aria-label="Dismiss address notice"
+                onClick={() => setAddrNoticeDismissed(true)}
+                className="text-amber-700 hover:text-amber-950 font-bold px-1"
+              >
+                ×
+              </button>
+            </div>
           )}
 
           {highValueTotal !== null && (
@@ -452,7 +508,13 @@ export function ChatScreen({ profile }: { profile: Profile }) {
                   <button
                     type="button"
                     disabled={streaming || updatingCart || !preview || highValueTotal !== null}
-                    onClick={() => void send("", { confirm: true, label: "Confirm order" })}
+                    onClick={() =>
+                      void send("", {
+                        confirm: true,
+                        confirmationId: preview?.confirmation_id,
+                        label: "Confirm order",
+                      })
+                    }
                     className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-700 text-white disabled:opacity-50 flex items-center gap-1.5"
                   >
                     {updatingCart && (

@@ -69,7 +69,9 @@ export function App() {
       </header>
 
       <main>
-        {tab === "chat" && <ChatScreen profile={profile} />}
+        {tab === "chat" && (
+          <ChatScreen profile={profile} onOpenProfile={() => setTab("profile")} />
+        )}
         {tab === "orders" && <OrdersScreen />}
         {tab === "profile" && <ProfileScreen profile={profile} onUpdate={setProfile} />}
       </main>

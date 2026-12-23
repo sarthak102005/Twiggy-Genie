@@ -43,6 +43,7 @@ from app.agent.options import (
     is_cancel_command,
     resolve_option_pick,
 )
+from app.core.errors import customer_message_for_code
 from app.llm.router import LLMRouter, ToolCallSpec, get_llm_router
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,8 @@ class AgentState(TypedDict, total=False):
     # Cart & pending preview & persisted real options
     cart: dict[str, Any]
     pending_preview: dict[str, Any] | None
+    shown_confirmation_id: str | None
+    requested_confirmation_id: str | None
     last_options: list[dict[str, Any]]
     candidate_options: list[dict[str, Any]]
     picked_option: dict[str, Any] | None
@@ -257,10 +260,34 @@ def build_genie_graph(
         }
 
     async def place_order_gate(state: AgentState) -> dict[str, Any]:
-        """Deterministic order placement node — NO LLM involved."""
+        """Deterministic order placement node — NO LLM involved.
+
+        Binds confirmation to what the user actually saw:
+        - UI Confirm sends `requested_confirmation_id`.
+        - Typed 'yes' is accepted ONLY if pending matches `shown_confirmation_id`.
+        - On CART_CHANGED, automatically fetches and shows a fresh preview.
+        """
         pending = state.get("pending_preview") or {}
-        cid = str(pending.get("confirmation_id", ""))
+        pending_cid = str(pending.get("confirmation_id", ""))
+        requested_cid = state.get("requested_confirmation_id")
+        shown_cid = state.get("shown_confirmation_id")
+        cid = str(requested_cid or pending_cid)
         trace = list(state.get("tool_trace") or [])
+
+        # If user typed "yes" for a preview that wasn't actually shown yet, show it first!
+        if not requested_cid and shown_cid and pending_cid and pending_cid != shown_cid:
+            await _emit("preview", pending)
+            reply = (
+                f"Your order summary was updated — new total is ₹{pending.get('total', 0)} "
+                f"(ETA ~{pending.get('eta_minutes', 0)} min). Please review and confirm again."
+            )
+            await _emit("token", {"text": reply})
+            return {
+                "pending_preview": pending,
+                "shown_confirmation_id": pending_cid,
+                "final_reply": reply,
+                "tool_trace": trace,
+            }
 
         await _emit("tool_start", {"tool": "place_order", "arguments": {"confirmation_id": "***"}})
         is_err, payload = await mcp_client.call_tool("place_order", {"confirmation_id": cid})
@@ -268,14 +295,57 @@ def build_genie_graph(
         trace.append({"tool": "place_order", "is_error": is_err, "result": payload})
 
         if is_err:
-            err_msg = payload.get("message", "Could not place the order.")
-            hint = payload.get("hint", "Please preview your cart again.")
-            reply = f"I couldn't place your order: {err_msg} {hint}"
-            await _emit("error", payload)
-            await _emit("token", {"text": reply})
+            code = str(payload.get("code", ""))
+            friendly = customer_message_for_code(code, str(payload.get("message", "")))
+
+            # On CART_CHANGED or expired/invalid preview, refresh cart + preview deterministically
+            if code in {"CART_CHANGED", "CONFIRMATION_EXPIRED"}:
+                c_err, cart_data = await mcp_client.call_tool("view_cart", {})
+                if not c_err:
+                    await _emit("cart", cart_data)
+                p_err, fresh_preview = await mcp_client.call_tool("preview_order", {})
+                if not p_err:
+                    await _emit("preview", fresh_preview)
+                    reply = (
+                        "Your cart changed, please review the new total "
+                        f"(₹{fresh_preview.get('total', 0)}, "
+                        f"ETA ~{fresh_preview.get('eta_minutes', 0)} min) and confirm again."
+                    )
+                    await _emit("token", {"text": reply})
+                    return {
+                        "cart": cart_data if not c_err else state.get("cart"),
+                        "pending_preview": fresh_preview,
+                        "shown_confirmation_id": str(fresh_preview.get("confirmation_id", "")),
+                        "final_reply": reply,
+                        "tool_trace": trace,
+                    }
+                if fresh_preview.get("code") == "HIGH_VALUE_ACK_REQUIRED":
+                    await _emit(
+                        "error",
+                        {
+                            "code": "HIGH_VALUE_ACK_REQUIRED",
+                            "message": customer_message_for_code("HIGH_VALUE_ACK_REQUIRED"),
+                        },
+                    )
+                    reply = (
+                        "Your cart changed and is now above ₹2,000. "
+                        "Please review and confirm the amount first."
+                    )
+                    await _emit("token", {"text": reply})
+                    return {
+                        "cart": cart_data if not c_err else state.get("cart"),
+                        "pending_preview": None,
+                        "shown_confirmation_id": None,
+                        "final_reply": reply,
+                        "tool_trace": trace,
+                    }
+
+            await _emit("error", {"code": code, "message": friendly})
+            await _emit("token", {"text": friendly})
             return {
                 "pending_preview": None,
-                "final_reply": reply,
+                "shown_confirmation_id": None,
+                "final_reply": friendly,
                 "tool_trace": trace,
             }
 
@@ -292,6 +362,7 @@ def build_genie_graph(
         await _emit("token", {"text": reply})
         return {
             "pending_preview": None,
+            "shown_confirmation_id": None,
             "cart": cart_data if not c_err else {"items": [], "total": 0, "version": 0},
             "final_reply": reply,
             "tool_trace": trace,
@@ -317,12 +388,10 @@ def build_genie_graph(
         )
 
         if is_err:
-            code = cart_data.get("code", "ERROR")
-            reply = (
-                f"Couldn't add {opt.get('name', dish_id)} ({code}): "
-                f"{cart_data.get('message', '')}"
-            )
-            await _emit("error", cart_data)
+            code = str(cart_data.get("code", "ERROR"))
+            friendly = customer_message_for_code(code, str(cart_data.get("message", "")))
+            reply = f"Couldn't add {opt.get('name', dish_id)}: {friendly}"
+            await _emit("error", {"code": code, "message": friendly})
             await _emit("token", {"text": reply})
             return {"final_reply": reply, "tool_trace": trace}
 
@@ -338,11 +407,10 @@ def build_genie_graph(
         )
 
         if p_err:
-            reply = (
-                f"Added {qty}x {opt.get('name', dish_id)} to your cart. "
-                f"{preview_data.get('message', '')} {preview_data.get('hint', '')}"
-            )
-            await _emit("error", preview_data)
+            p_code = str(preview_data.get("code", "ERROR"))
+            p_friendly = customer_message_for_code(p_code, str(preview_data.get("message", "")))
+            reply = f"Added {qty}x {opt.get('name', dish_id)} to your cart. {p_friendly}"
+            await _emit("error", {"code": p_code, "message": p_friendly})
             await _emit("token", {"text": reply})
             return {"cart": cart_data, "final_reply": reply, "tool_trace": trace}
 
@@ -356,6 +424,7 @@ def build_genie_graph(
         return {
             "cart": cart_data,
             "pending_preview": preview_data,
+            "shown_confirmation_id": str(preview_data.get("confirmation_id", "")),
             "final_reply": reply,
             "tool_trace": trace,
         }

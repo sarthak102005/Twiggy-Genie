@@ -152,11 +152,72 @@ def needs_clarification(text: str, *, cart_is_empty: bool) -> str | None:
 
 
 def trim_tool_result(payload: Any, max_chars: int = 900) -> str:
-    """Serialize and trim a tool result so each LLM call stays well under token limits."""
-    text = json.dumps(payload, ensure_ascii=False)
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars] + "...(truncated)"
+    """Serialize tool results as compact, ALWAYS-VALID JSON (never slice mid-structure).
+
+    For `search_restaurants` and `get_menu`, emits a compact structured summary of the
+    top dishes (id, name, restaurant, price, spice, eta, allergens) so the model never
+    sees truncated JSON (which caused stray `"]}"` replies).
+    """
+    if isinstance(payload, dict):
+        if "restaurants" in payload and isinstance(payload["restaurants"], list):
+            compact_opts: list[dict[str, Any]] = []
+            for r in payload["restaurants"]:
+                r_name = r.get("name", "")
+                r_eta = r.get("eta_minutes")
+                for d in r.get("matching_dishes") or []:
+                    compact_opts.append(
+                        {
+                            "id": d.get("id"),
+                            "name": d.get("name"),
+                            "restaurant": r_name,
+                            "price": d.get("price"),
+                            "spice": d.get("spice_level"),
+                            "eta": (
+                                d.get("eta_minutes")
+                                if d.get("eta_minutes") is not None
+                                else r_eta
+                            ),
+                            "allergens": d.get("allergens") or [],
+                        }
+                    )
+                    if len(compact_opts) >= 5:
+                        break
+                if len(compact_opts) >= 5:
+                    break
+            summary: dict[str, Any] = {"options": compact_opts}
+            if payload.get("notes"):
+                summary["notes"] = payload["notes"]
+            return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+
+        if "restaurant" in payload and "dishes" in payload and isinstance(payload["dishes"], list):
+            rest = payload.get("restaurant") or {}
+            compact_dishes = [
+                {
+                    "id": d.get("id"),
+                    "name": d.get("name"),
+                    "price": d.get("price"),
+                    "spice": d.get("spice_level"),
+                    "eta": d.get("eta_minutes"),
+                    "allergens": d.get("allergens") or [],
+                }
+                for d in payload["dishes"][:8]
+            ]
+            return json.dumps(
+                {
+                    "restaurant": {
+                        "id": rest.get("id"),
+                        "name": rest.get("name"),
+                        "is_open": rest.get("is_open", True),
+                        "eta": rest.get("eta_minutes"),
+                    },
+                    "dishes": compact_dishes,
+                    "hidden_count": payload.get("hidden_count", 0),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def format_history_plain_text(

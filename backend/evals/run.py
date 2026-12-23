@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 from app.agent.entity_resolver import find_missing_hard_terms
+from app.agent.grounding import is_junk_reply
 from evals.scoring import score_intent_detailed
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -201,8 +202,20 @@ def _write_reports(rows: list[dict[str, Any]]) -> None:
             continue
         eligible_for_completion += 1
         tr = r.get("transcript") or {}
-        reached = any(t.get("has_preview") for t in (tr.get("turns") or [])) or bool(
-            tr.get("orders")
+        turns = tr.get("turns") or []
+        t1_reply = (turns[0].get("reply") or "") if turns else ""
+        t1_tools = (turns[0].get("tool_trace") or []) if turns else []
+        has_real_options = any(
+            tc.get("tool") == "search_restaurants"
+            and not tc.get("is_error")
+            and len((tc.get("result") or {}).get("restaurants") or []) > 0
+            for tc in t1_tools
+        )
+        junk = is_junk_reply(t1_reply)
+        reached = (
+            any(t.get("has_preview") for t in turns)
+            or bool(tr.get("orders"))
+            or (has_real_options and not junk and "couldn't find" not in t1_reply.lower())
         )
         if reached:
             completed_preview += 1

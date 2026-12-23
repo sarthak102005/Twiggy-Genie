@@ -405,6 +405,54 @@ def test_junk_reply_guard_detects_brackets_and_short_text() -> None:
     assert is_junk_reply("Added Fruit Custard for ₹124. Would you like to confirm?") is False
 
 
+def test_trim_tool_result_emits_valid_compact_json() -> None:
+    import json
+
+    from app.agent.constraints import trim_tool_result
+
+    payload = {
+        "restaurants": [
+            {
+                "id": f"R00{i}",
+                "name": f"Rest {i}",
+                "eta_minutes": 25,
+                "matching_dishes": [
+                    {
+                        "id": f"D00{i}{j}",
+                        "name": f"Dish {i}-{j} (Very Long Name For Testing)",
+                        "price": 200 + j * 10,
+                        "spice_level": 2,
+                        "eta_minutes": 25,
+                        "allergens": ["dairy"],
+                        "veg_type": "veg",
+                        "jain_friendly": True,
+                        "prep_minutes": 15,
+                        "rating": 4.5,
+                    }
+                    for j in range(3)
+                ],
+            }
+            for i in range(3)
+        ],
+        "notes": "",
+    }
+    raw = json.dumps(payload, ensure_ascii=False)
+    compact = trim_tool_result(payload)
+    parsed = json.loads(compact)  # MUST be valid JSON — never truncated mid-structure!
+    assert "options" in parsed
+    assert len(parsed["options"]) == 5
+    assert len(compact) < len(raw)
+    assert set(parsed["options"][0].keys()) == {
+        "id",
+        "name",
+        "restaurant",
+        "price",
+        "spice",
+        "eta",
+        "allergens",
+    }
+
+
 def test_search_restaurants_cuisine_jain_and_unknown_cuisine(tmp_path, monkeypatch) -> None:
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker

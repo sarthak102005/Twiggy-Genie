@@ -754,6 +754,29 @@ def build_genie_graph(
         final_last_options = list(state.get("last_options") or [])
         reply = strip_markdown_tables(reply, has_options=bool(final_last_options))
         if is_junk_reply(reply):
+            if not state.get("regen_attempted", False) and model_calls < MAX_MODEL_CALLS:
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your last reply was empty or malformed. "
+                            "Write 1-2 short plain sentences using only the tool results above "
+                            "(no JSON, no brackets, no tables)."
+                        ),
+                    }
+                )
+                return {
+                    "messages": msgs,
+                    "model_calls": model_calls,
+                    "model_ms": model_ms,
+                    "retry_ms": retry_ms,
+                    "preferred_provider": resp.provider,
+                    "pending_tool_calls": [],
+                    "hallucinated_entities": hallucinated,
+                    "hallucinated_violations": violations,
+                    "regen_attempted": True,
+                    "route": "retry_llm",
+                }
             reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
         await _emit("token", {"text": reply})

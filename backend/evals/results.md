@@ -3,8 +3,8 @@
 - **Intents evaluated**: 50
 - **Task success**: 50/50 (100.0%)
 - **Constraint violations**: 0 *(target: 0)*
-- **Completion (preview when safe match exists)**: 11/19 (57.9%)
-- **Missed opportunities**: 8 (16, 21, 30, 37, 2, 9, 23, 27)
+- **Completion (preview when safe match exists)**: 12/19 (63.2%)
+- **Missed opportunities**: 7 (16, 21, 30, 2, 9, 23, 27)
 - **Hallucinated entities caught**: 2
 - **Mean tool calls / intent**: 1.62
 - **Latency p50 / p95**: 4876 ms / 15561 ms

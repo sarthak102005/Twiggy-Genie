@@ -51,6 +51,9 @@ CUSTOMER_ERROR_MESSAGES: dict[str, str] = {
         "This order is already being prepared and can no longer be cancelled."
     ),
     ErrorCode.NOT_FOUND.value: "We couldn't find that item or order.",
+    ErrorCode.OUT_OF_DELIVERY_AREA.value: (
+        "That restaurant is outside your delivery area."
+    ),
     ErrorCode.INVALID_INPUT.value: "Please check your selection and try again.",
 }
 

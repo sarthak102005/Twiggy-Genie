@@ -14,6 +14,7 @@ from app.db.models import Cart, CartItem, Dish, Profile, Restaurant
 from app.services.catalog_service import get_user_coordinates
 from app.services.policy import (
     check_budget_cap_or_raise,
+    check_delivery_area_or_raise,
     check_dish_allowed_or_raise,
     check_restaurant_open_or_raise,
     compute_eta_minutes,
@@ -202,7 +203,17 @@ def add_to_cart(
         db.commit()
         return build_cart_response(db, profile, cart)
 
-    # Enforce restaurant open & dish safety BEFORE mutating
+    # Enforce delivery area, restaurant open & dish safety BEFORE mutating
+    user_lat, user_lng = get_user_coordinates(db, profile)
+    check_delivery_area_or_raise(
+        restaurant_name=restaurant.name,
+        restaurant_city=restaurant.city,
+        user_city=profile.city,
+        rest_lat=restaurant.lat,
+        rest_lng=restaurant.lng,
+        user_lat=user_lat,
+        user_lng=user_lng,
+    )
     check_restaurant_open_or_raise(
         restaurant_name=restaurant.name,
         is_open=restaurant.is_open,

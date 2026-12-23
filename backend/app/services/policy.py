@@ -7,7 +7,7 @@ Fails closed on unknown diet or allergen values.
 import math
 from datetime import datetime, time
 
-from app.core.constants import Allergen, Diet, ErrorCode, VegType
+from app.core.constants import MAX_DELIVERY_DISTANCE_KM, Allergen, Diet, ErrorCode, VegType
 from app.core.errors import TwiggyError
 
 VALID_DIETS: frozenset[str] = frozenset(d.value for d in Diet)
@@ -199,5 +199,37 @@ def check_budget_cap_or_raise(total: int, budget_cap: int | None) -> None:
             ErrorCode.OVER_BUDGET_CAP,
             f"Cart total ₹{total} exceeds your budget cap of ₹{budget_cap}.",
             "Remove items, lower quantities, or choose a cheaper dish.",
+            status_code=400,
+        )
+
+
+def check_delivery_area_or_raise(
+    *,
+    restaurant_name: str,
+    restaurant_city: str,
+    user_city: str,
+    rest_lat: float,
+    rest_lng: float,
+    user_lat: float,
+    user_lng: float,
+    max_distance_km: float = MAX_DELIVERY_DISTANCE_KM,
+) -> None:
+    """Reject restaurants outside the caller's city or beyond the max delivery distance."""
+    if restaurant_city.strip().lower() != user_city.strip().lower():
+        raise TwiggyError(
+            ErrorCode.OUT_OF_DELIVERY_AREA,
+            f"'{restaurant_name}' is in {restaurant_city}, outside your city ({user_city}).",
+            "Search for restaurants in your delivery city instead.",
+            status_code=400,
+        )
+    dist_km = haversine_km(rest_lat, rest_lng, user_lat, user_lng)
+    if dist_km > max_distance_km:
+        raise TwiggyError(
+            ErrorCode.OUT_OF_DELIVERY_AREA,
+            (
+                f"'{restaurant_name}' is {dist_km:.1f} km away, beyond the "
+                f"{max_distance_km:.0f} km delivery limit."
+            ),
+            "Choose a closer restaurant in your delivery area.",
             status_code=400,
         )

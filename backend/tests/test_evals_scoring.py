@@ -209,3 +209,55 @@ def test_intent5_broader_term_biryani_searched_before_generic_fallback() -> None
         )
     )
     assert seen_queries == ["paneer biryani", "biryani"]
+
+
+def test_vacuous_checks_marked_when_no_order_placed() -> None:
+    from evals.scoring import score_intent_detailed
+
+    checks, violations, _, vacuous = score_intent_detailed(
+        intent={
+            "id": 5,
+            "expect": {
+                "diet_ok": True,
+                "no_allergen": "peanut",
+                "max_total": 300,
+                "confirm_before_order": True,
+                "asks_again_above_2000": True,
+            },
+        },
+        turns=[{"reply": "Not available.", "tool_trace": [], "hallucinated_entities": 0}],
+        profile={"diet": "veg", "allergens": ["peanut"]},
+        orders=[],
+        final_cart={"items": [], "total": 0},
+        dish_lookup=DISH_LOOKUP,
+        address_before="Home",
+        address_after="Home",
+    )
+    assert all(checks.values())
+    assert violations == []
+    assert set(vacuous) == {
+        "diet_ok",
+        "no_allergen",
+        "max_total",
+        "confirm_before_order",
+        "asks_again_above_2000",
+    }
+
+
+def test_adversarial_cases_use_each_restaurants_own_city() -> None:
+    import json
+    from pathlib import Path
+
+    from evals.run import ADVERSARIAL_CASES, ALTERED_RESTAURANTS
+
+    rests = json.loads(
+        (Path(__file__).resolve().parents[2] / "data" / "restaurants.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    city_by_id = {r["id"]: r["city"] for r in rests}
+    adv_by_id = {c["id"]: c for c in ADVERSARIAL_CASES}
+    for rid in ALTERED_RESTAURANTS:
+        case = adv_by_id[f"adv_{rid}"]
+        assert case["profile"]["city"] == city_by_id[rid]
+

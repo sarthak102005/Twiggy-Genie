@@ -11,7 +11,12 @@ from sqlalchemy.orm import Session
 from app.core.constants import ErrorCode
 from app.core.errors import TwiggyError
 from app.db.models import Dish, Profile, Restaurant
-from app.services.policy import compute_eta_minutes, is_dish_safe, merge_allergens
+from app.services.policy import (
+    check_delivery_area_or_raise,
+    compute_eta_minutes,
+    is_dish_safe,
+    merge_allergens,
+)
 
 
 def get_city_centroid(db: Session, city: str) -> tuple[float, float]:
@@ -174,6 +179,17 @@ def get_menu(
             status_code=404,
         )
 
+    user_lat, user_lng = get_user_coordinates(db, profile)
+    check_delivery_area_or_raise(
+        restaurant_name=restaurant.name,
+        restaurant_city=restaurant.city,
+        user_city=profile.city,
+        rest_lat=restaurant.lat,
+        rest_lng=restaurant.lng,
+        user_lat=user_lat,
+        user_lng=user_lng,
+    )
+
     forbidden = merge_allergens(profile.allergens or [], exclude_allergens)
     dishes = db.scalars(
         select(Dish)
@@ -181,7 +197,6 @@ def get_menu(
         .order_by(Dish.rating.desc(), Dish.price.asc())
     ).all()
 
-    user_lat, user_lng = get_user_coordinates(db, profile)
     safe: list[dict[str, Any]] = []
     hidden_count = 0
     for d in dishes:

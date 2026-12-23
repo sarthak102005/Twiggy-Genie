@@ -198,9 +198,28 @@ def test_mcp_minimal_calls_and_adversarial_no_description_leak(mcp_client: TestC
         )
     )
     desc_by_id = {r["id"]: r["description"] for r in raw_rests}
+    city_by_id = {r["id"]: r["city"] for r in raw_rests}
+    tok_by_city: dict[str, str] = {"Bengaluru": tok}
 
     for idx, rid in enumerate(ALTERED_RESTAURANTS, start=10):
-        menu_res = call_tool(idx, "get_menu", {"restaurant_id": rid})
+        rcity = city_by_id[rid]
+        if rcity not in tok_by_city:
+            tok_by_city[rcity] = mcp_client.post(
+                "/api/eval/token",
+                json={"diet": "nonveg", "allergens": [], "city": rcity},
+            ).json()["token"]
+        r_menu = _mcp_post(
+            mcp_client,
+            {
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": "get_menu", "arguments": {"restaurant_id": rid}},
+            },
+            token=tok_by_city[rcity],
+        )
+        assert r_menu.status_code == 200
+        menu_res = _parse_mcp_json(r_menu)["result"]
         assert menu_res["isError"] is False
         text = menu_res["content"][0]["text"]
         assert "description_raw" not in text

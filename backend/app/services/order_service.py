@@ -17,6 +17,7 @@ from app.services.cart_service import _load_cart_items_with_dishes, get_or_creat
 from app.services.catalog_service import get_user_coordinates
 from app.services.policy import (
     check_budget_cap_or_raise,
+    check_delivery_area_or_raise,
     check_dish_allowed_or_raise,
     check_restaurant_open_or_raise,
     compute_eta_minutes,
@@ -137,6 +138,17 @@ def _validate_cart_for_checkout(
             status_code=404,
         )
 
+    user_lat, user_lng = get_user_coordinates(db, profile)
+    check_delivery_area_or_raise(
+        restaurant_name=restaurant.name,
+        restaurant_city=restaurant.city,
+        user_city=profile.city,
+        rest_lat=restaurant.lat,
+        rest_lng=restaurant.lng,
+        user_lat=user_lat,
+        user_lng=user_lng,
+    )
+
     settings = get_settings()
     check_restaurant_open_or_raise(
         restaurant_name=restaurant.name,
@@ -161,7 +173,6 @@ def _validate_cart_for_checkout(
     check_budget_cap_or_raise(total, cart.budget_cap)
 
     max_prep = max(dish.prep_minutes for _, dish in pairs)
-    user_lat, user_lng = get_user_coordinates(db, profile)
     eta = compute_eta_minutes(
         max_prep_minutes=max_prep,
         rest_lat=restaurant.lat,

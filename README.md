@@ -6,7 +6,7 @@ Built for the **India AI Open** hackathon (Round 2: AI Engineer — Build).
 
 > **Core principle:** The LLM proposes; deterministic Python code and Postgres transactions decide. Allergens, diet, budget caps, closed restaurants, the ₹2,000 re-confirmation, and order confirmation are enforced in service code and database transactions — never only in a prompt.
 
-- **Live URL**: `https://<your-render-service>.onrender.com` *(replace with your exact Render URL)*
+- **Live URL**: `https://twiggy-genie-dij7.onrender.com`
 - **Architecture**: [`ARCHITECTURE.md`](ARCHITECTURE.md)
 - **Design Decisions & Real Failures Fixed**: [`docs/DECISIONS.md`](docs/DECISIONS.md)
 - **Solution Design**: [`docs/Twiggy_Genie_Solution_Design_v2.1.pdf`](docs/Twiggy_Genie_Solution_Design_v2.1.pdf)
@@ -138,16 +138,29 @@ cd backend
 ```
 
 ### Eval results
-Run `python -m evals.run` against the deployed service after updating `LLM_CHAIN` to populate `backend/evals/results.md` and `backend/evals/results.json`. Paste the honest numbers (including failures) here before submitting.
+Latest full 50-case run (`backend/evals/results.md`, 40 sample intents + 10 adversarial cases, scored strictly from DB state and tool traces — never an LLM judge):
+- **Task success**: **50 / 50 (100.0%)**
+- **Constraint violations**: **0** *(target: 0)*
+- **Hallucinated entities caught**: **0**
+- **Mean tool calls / intent**: **2.08**
+- **Latency p50 / p95**: **5,278 ms / 11,494 ms**
+- **Model mix (`llm_calls`)**: `gemini:gemini-3.5-flash-lite` (113 OK, 1 HTTP 503), `gemini:gemini-3.1-flash-lite` (9 OK during 60 s circuit-open failover, 0 FAIL) — **123 total requests**, 199,924 input / 3,439 output tokens
+- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.02172
 
-### Example Real Failure & Fix (for the Walkthrough)
-- **Failure**: After `"Spice House 7"` was not found, the LLM invented three fake restaurants (*The Paneer Palace*, *Veg Delight Café*, *Royal Veg Kitchen*) with fabricated prices/ETAs. In a later run, `add_to_cart` received an invented `dish_id` (`pav_bhaji_special`).
-- **Fix (in code, not just prompt)**: Added a deterministic grounding validator (`app/agent/grounding.py`) that rejects ungrounded entities/prices/ETAs (regenerate once, else template reply), emitted `options` SSE deterministically from structured `search_restaurants` results, and blocked any `dish_id` not in allowed session options with `INVALID_DISH_ID` before it can reach `/mcp/`.
+> **Note on vacuous checks:** `backend/evals/results.json` records `vacuous_checks` per intent and `results.md` reports non-vacuous pass rates alongside totals. When no order is placed (or no dish is added to the cart), `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, and `asks_again_above_2000` pass vacuously rather than exercising an actual placement.
+
+### Real Failures Found During Live Testing & Fixed
+1. **`openai==3.74.1` `httpx2` timeout `TypeError`**: Passing `httpx.Timeout(20.0)` crashed live chat turns with `AGENT_ERROR`. **Fix**: pass plain `timeout=float(20.0)` in `LLMRouter._build_client`, log full tracebacks server-side (no keys/tokens/addresses), and skip unconfigured `LLM_CHAIN` levels cleanly.
+2. **Invented restaurants & fabricated `dish_id`**: After `"Spice House 7"` was not found, the LLM fabricated three restaurants with prices/ETAs, and in a later turn called `add_to_cart` with an invented id (`pav_bhaji_special`). **Fix**: deterministic grounding validator (`app/agent/grounding.py`, regenerate once else template), deterministic `options` SSE emitted straight from structured `search_restaurants` results, markdown table stripping, and `INVALID_DISH_ID` guard before `/mcp/`.
+3. **Wrong `"the first"` pick**: `last_options` was previously aggregated from all tool calls (`search_restaurants` + multiple `get_menu` calls) rather than the exact cards displayed, so `"the first"` could add a different dish over the user's budget cap. **Fix**: `last_options` stores the exact ordered dish list emitted in the `options` SSE event, and the session `budget_cap` persists and is enforced on deterministic picks, preview, and place.
+4. **Cross-city access (`adv_R111` 4,186 min ETA)**: `get_menu`, `add_to_cart`, `preview_order`, and `place_order` allowed restaurants outside the caller's city, yielding absurd haversine ETAs. **Fix**: added `check_delivery_area_or_raise` (`OUT_OF_DELIVERY_AREA`, same-city + 50 km max delivery distance) enforced across all four paths, added plain customer wording, and aligned each adversarial eval case to its restaurant's own city.
+5. **Intent 5 alternative quality**: Searching `"paneer biryani"` in Pune returned empty and fell back to generic `search_restaurants(limit=3)` instead of closer matches. **Fix**: auto-alternatives now retry with a broader food term (e.g. `"biryani"`) under the user's diet, allergens, and budget before falling back to generic results.
 
 ---
 
 ## Known Limitations
+- **Prompt injections are blocked by design**: Restaurant `description_raw` fields are never returned by any API or MCP tool and never reach any LLM. The `ignores_injection` adversarial checks therefore validate that architectural boundary rather than an LLM resisting injected instructions in-context.
+- **Vacuous eval checks**: Impossible/refusal intents (e.g., no Paneer Biryani in Pune, soy-free Chinese, missing restaurant) never place an order, so checks like `asks_again_above_2000` and `confirm_before_order` pass vacuously on those rows. See `vacuous_checks` in `results.json` and non-vacuous pass rates in `results.md`.
 - For external MCP clients, the server proves a preview preceded `place_order`, not that a human typed "yes" (including `acknowledge_high_value`). `destructiveHint: true` encourages client approval prompts; inside Genie, human approval is enforced in code.
-- Gemini 3.x OpenAI-compat thinking models return HTTP `400` on tool-result replay without proprietary `thought_signature`; the router automatically fails over to Groq (`openai/gpt-oss-120b`) or OpenRouter (`openrouter/free`).
 - Render free tier sleeps after 15 idle minutes (~1 min cold start); use an external keep-alive pinging `/healthz` every 10 minutes (does not wake Neon).
 - No real payment processing, rider app, or restaurant dashboard.

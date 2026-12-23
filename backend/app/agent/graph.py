@@ -515,6 +515,11 @@ def build_genie_graph(
                                 "name": tc.name,
                                 "arguments": json.dumps(tc.arguments),
                             },
+                            **(
+                                {"extra_content": tc.extra_content}
+                                if tc.extra_content is not None
+                                else {}
+                            ),
                         }
                         for tc in resp.tool_calls
                     ],

@@ -271,6 +271,8 @@ def main() -> None:
         )
         row = {
             "id": iid,
+            "prompt": it["text"],
+            "follow_up": follow_up,
             "passed": all(checks.values()) and len(violations) == 0,
             "checks": checks,
             "violations": violations,
@@ -278,6 +280,12 @@ def main() -> None:
             "tool_calls": sum(len(t["tool_trace"]) for t in turns),
             "latency_ms": sum(t["latency_ms"] for t in turns),
             "models_used": [m for t in turns for m in t["models_used"]],
+            "transcript": {
+                "turns": turns,
+                "final_cart": cart,
+                "orders": orders_full,
+                "address_unchanged": addr_before == addr_after,
+            },
         }
         with RESULTS_JSONL.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")

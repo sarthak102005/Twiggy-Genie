@@ -49,6 +49,7 @@ class ToolCallSpec:
     id: str
     name: str
     arguments: dict[str, Any]
+    extra_content: dict[str, Any] | None = None
 
 
 @dataclass
@@ -137,6 +138,33 @@ def _log_llm_call(
         logger.warning("Failed to log llm_call: %s", type(exc).__name__)
 
 
+def _adapt_messages_for_provider(
+    provider: str,
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert tool-call messages lacking Gemini thought_signature to plain text for Gemini."""
+    if provider != "gemini":
+        return messages
+    needs_flatten = False
+    for m in messages:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                if not tc.get("extra_content"):
+                    needs_flatten = True
+                    break
+    if not needs_flatten:
+        return messages
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            names = [tc.get("function", {}).get("name", "tool") for tc in m["tool_calls"]]
+            out.append({"role": "assistant", "content": f"(called tools: {', '.join(names)})"})
+        elif role == "tool":
+            out.append({"role": "user", "content": f"[tool result] {m.get('content', '')}"})
+        else:
+            out.append(m)
+    return out
 def _parse_retry_after(exc: APIStatusError) -> float | None:
     try:
         raw = exc.response.headers.get("retry-after")
@@ -237,8 +265,16 @@ class LLMRouter:
             args = json.loads(tc.function.arguments or "{}")
             if not isinstance(args, dict):
                 raise ValueError("Tool arguments must be a JSON object")
+            extra = getattr(tc, "extra_content", None)
+            if extra is None and hasattr(tc, "model_extra") and tc.model_extra:
+                extra = tc.model_extra.get("extra_content")
             parsed_calls.append(
-                ToolCallSpec(id=tc.id, name=tc.function.name, arguments=args)
+                ToolCallSpec(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments=args,
+                    extra_content=extra if isinstance(extra, dict) else None,
+                )
             )
         return content, parsed_calls, in_tok, out_tok
 
@@ -269,8 +305,9 @@ class LLMRouter:
             for attempt in range(2):
                 start = time.perf_counter()
                 try:
+                    adapted_msgs = _adapt_messages_for_provider(slot.provider, messages)
                     content, tool_calls, in_tok, out_tok = await self._call_slot(
-                        slot, api_key, messages, tools
+                        slot, api_key, adapted_msgs, tools
                     )
                     latency_ms = int((time.perf_counter() - start) * 1000)
                     _log_llm_call(
@@ -321,9 +358,10 @@ class LLMRouter:
                     if code == 400:
                         body_preview = ""
                         try:
-                            body_preview = (exc.response.text or "")[:400].replace("\n", " ")
+                            body_preview = (exc.response.text or "")[:180].replace("\n", " ")
                         except Exception:  # noqa: BLE001
-                            body_preview = str(exc)[:200]
+                            body_preview = str(exc)[:140]
+                        last_reason = f"http_400:{slot.key}:{body_preview}"
                         logger.warning(
                             "LLM slot %s HTTP 400 (%dms): body=%s",
                             slot.key,

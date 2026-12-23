@@ -16,14 +16,16 @@ from app.services.policy import (
     compute_eta_minutes,
     is_dish_safe,
     merge_allergens,
+    normalize_city,
 )
 
 
 def get_city_centroid(db: Session, city: str) -> tuple[float, float]:
     """Return average (lat, lng) of restaurants in the given city."""
+    canon_city = normalize_city(city)
     row = db.execute(
         select(func.avg(Restaurant.lat), func.avg(Restaurant.lng)).where(
-            func.lower(Restaurant.city) == city.strip().lower()
+            func.lower(Restaurant.city) == canon_city.lower()
         )
     ).one()
     if row[0] is not None and row[1] is not None:
@@ -82,7 +84,8 @@ def search_restaurants(
     )
     bounded_limit = max(1, min(int(limit), 25))
 
-    stmt = select(Restaurant).where(func.lower(Restaurant.city) == profile.city.strip().lower())
+    canon_city = normalize_city(profile.city)
+    stmt = select(Restaurant).where(func.lower(Restaurant.city) == canon_city.lower())
     if cuisine:
         stmt = stmt.where(func.lower(Restaurant.cuisine).contains(cuisine.strip().lower()))
     if min_rating is not None:

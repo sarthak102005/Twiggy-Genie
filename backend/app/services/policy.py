@@ -7,11 +7,56 @@ Fails closed on unknown diet or allergen values.
 import math
 from datetime import datetime, time
 
-from app.core.constants import MAX_DELIVERY_DISTANCE_KM, Allergen, Diet, ErrorCode, VegType
+from app.core.constants import (
+    ALL_CITIES,
+    MAX_DELIVERY_DISTANCE_KM,
+    Allergen,
+    Diet,
+    ErrorCode,
+    VegType,
+)
 from app.core.errors import TwiggyError
 
 VALID_DIETS: frozenset[str] = frozenset(d.value for d in Diet)
 VALID_ALLERGENS: frozenset[str] = frozenset(a.value for a in Allergen)
+
+CITY_ALIASES: dict[str, str] = {
+    "bengaluru": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "blr": "Bengaluru",
+    "chennai": "Chennai",
+    "madras": "Chennai",
+    "maa": "Chennai",
+    "delhi": "Delhi",
+    "new delhi": "Delhi",
+    "gurugram": "Delhi",
+    "gurgaon": "Delhi",
+    "del": "Delhi",
+    "hyderabad": "Hyderabad",
+    "hyd": "Hyderabad",
+    "secunderabad": "Hyderabad",
+    "mumbai": "Mumbai",
+    "bombay": "Mumbai",
+    "bom": "Mumbai",
+    "pune": "Pune",
+    "poona": "Pune",
+    "pnq": "Pune",
+}
+
+
+def normalize_city(city: str) -> str:
+    """Normalize city input (trim, casefold, alias map); reject unknown cities (fail closed)."""
+    cleaned = " ".join((city or "").strip().split()).casefold()
+    canonical = CITY_ALIASES.get(cleaned)
+    if canonical is not None:
+        return canonical
+    supported = ", ".join(ALL_CITIES)
+    raise TwiggyError(
+        ErrorCode.INVALID_INPUT,
+        f"Unsupported city '{city}'. Supported cities: {supported}.",
+        f"Choose one of the six supported cities: {supported}.",
+        status_code=422,
+    )
 
 
 def validate_diet(diet: str) -> str:
@@ -215,10 +260,12 @@ def check_delivery_area_or_raise(
     max_distance_km: float = MAX_DELIVERY_DISTANCE_KM,
 ) -> None:
     """Reject restaurants outside the caller's city or beyond the max delivery distance."""
-    if restaurant_city.strip().lower() != user_city.strip().lower():
+    canon_rest_city = normalize_city(restaurant_city)
+    canon_user_city = normalize_city(user_city)
+    if canon_rest_city != canon_user_city:
         raise TwiggyError(
             ErrorCode.OUT_OF_DELIVERY_AREA,
-            f"'{restaurant_name}' is in {restaurant_city}, outside your city ({user_city}).",
+            f"'{restaurant_name}' is in {canon_rest_city}, outside your city ({canon_user_city}).",
             "Search for restaurants in your delivery city instead.",
             status_code=400,
         )

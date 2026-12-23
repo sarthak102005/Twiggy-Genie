@@ -10,7 +10,7 @@ from app.core.constants import ErrorCode
 from app.core.errors import TwiggyError
 from app.core.security import generate_opaque_token, hash_password, hash_token, verify_password
 from app.db.models import Cart, Profile, Token, User
-from app.services.policy import validate_allergens, validate_diet
+from app.services.policy import normalize_city, validate_allergens, validate_diet
 
 WEB_TOKEN_TTL_DAYS = 7
 
@@ -56,6 +56,7 @@ def signup(
 
     valid_diet = validate_diet(diet)
     valid_allergens = validate_allergens(allergens)
+    valid_city = normalize_city(city or "Bengaluru")
 
     user = User(
         id=str(uuid.uuid4()),
@@ -65,7 +66,7 @@ def signup(
     )
     profile = Profile(
         user_id=user.id,
-        city=city.strip() or "Bengaluru",
+        city=valid_city,
         address_text=address_text.strip() or "Default Address",
         diet=valid_diet,
         allergens=valid_allergens,
@@ -169,6 +170,7 @@ def create_eval_user_and_token(
     """Create a fresh is_eval user and return a bearer token usable for /mcp and /api."""
     valid_diet = validate_diet(diet)
     valid_allergens = validate_allergens(allergens)
+    valid_city = normalize_city(city or "Bengaluru")
     uid = str(uuid.uuid4())
     user = User(
         id=uid,
@@ -178,8 +180,8 @@ def create_eval_user_and_token(
     )
     profile = Profile(
         user_id=uid,
-        city=city.strip() or "Bengaluru",
-        address_text=f"Eval Address, {city.strip() or 'Bengaluru'}",
+        city=valid_city,
+        address_text=f"Eval Address, {valid_city}",
         diet=valid_diet,
         allergens=valid_allergens,
         default_budget=budget,
@@ -243,7 +245,7 @@ def update_profile(
     """Update mutable profile fields (never reachable from MCP tools)."""
     profile = get_profile(db, user_id)
     if city is not None:
-        profile.city = city.strip() or profile.city
+        profile.city = normalize_city(city)
     if address_text is not None:
         profile.address_text = address_text.strip() or profile.address_text
     if lat is not None:

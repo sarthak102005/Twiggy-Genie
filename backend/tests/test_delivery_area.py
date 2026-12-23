@@ -12,7 +12,7 @@ from app.core.errors import TwiggyError, customer_message_for_code
 from app.db.models import CartItem, Dish, Profile, Restaurant
 from app.db.session import get_engine, get_session_factory
 from app.services import auth_service, cart_service, catalog_service, order_service
-from app.services.policy import check_delivery_area_or_raise
+from app.services.policy import check_delivery_area_or_raise, normalize_city
 from scripts.seed import seed_database
 
 
@@ -123,3 +123,60 @@ def test_get_menu_add_preview_place_reject_cross_city(area_db) -> None:
         with pytest.raises(TwiggyError) as exc_place:
             order_service.place_order(db, profile, confirmation_id=prev["confirmation_id"])
         assert exc_place.value.code == ErrorCode.OUT_OF_DELIVERY_AREA
+
+
+def test_normalize_city_aliases_and_unknown_city(area_db) -> None:
+    expected = {
+        "  Bangalore  ": "Bengaluru",
+        "blr": "Bengaluru",
+        "BOMBAY": "Mumbai",
+        "bom": "Mumbai",
+        "New Delhi": "Delhi",
+        "gurugram": "Delhi",
+        "Gurgaon": "Delhi",
+        "madras": "Chennai",
+        "poona": "Pune",
+        "Hyderabad": "Hyderabad",
+        "hyd": "Hyderabad",
+        "secunderabad": "Hyderabad",
+    }
+    for raw, canon in expected.items():
+        assert normalize_city(raw) == canon
+
+    with pytest.raises(TwiggyError) as exc:
+        normalize_city("Kolkata")
+    assert exc.value.code == ErrorCode.INVALID_INPUT
+    for city in ("Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"):
+        assert city in exc.value.message
+
+    # End-to-end via service layer: alias in eval user & profile update + search
+    with area_db() as db:
+        user, _ = auth_service.create_eval_user_and_token(
+            db, diet="veg", allergens=[], city="Bangalore", budget=None
+        )
+        profile = auth_service.get_profile(db, user.id)
+        assert profile.city == "Bengaluru"
+
+        results = catalog_service.search_restaurants(db, profile, limit=2)
+        assert len(results) > 0
+        assert all(r["city"] == "Bengaluru" for r in results)
+
+        updated = auth_service.update_profile(db, user.id, city="Bombay")
+        assert updated.city == "Mumbai"
+
+        with pytest.raises(TwiggyError) as exc_upd:
+            auth_service.update_profile(db, user.id, city="Atlantis")
+        assert exc_upd.value.code == ErrorCode.INVALID_INPUT
+        assert "Bengaluru" in exc_upd.value.message
+
+        # Delivery-area check accepts alias matching canonical restaurant city
+        check_delivery_area_or_raise(
+            restaurant_name="Sweet Co 111",
+            restaurant_city="Delhi",
+            user_city="New Delhi",
+            rest_lat=28.6139,
+            rest_lng=77.2090,
+            user_lat=28.6139,
+            user_lng=77.2090,
+        )
+

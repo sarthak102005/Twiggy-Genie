@@ -138,14 +138,25 @@ cd backend
 ```
 
 ### Eval results
-Latest full 50-case run (`backend/evals/results.md`, 40 sample intents + 10 adversarial cases, scored strictly from DB state and tool traces — never an LLM judge):
-- **Task success**: **50 / 50 (100.0%)**
+Latest 50-case results (`backend/evals/results.md`, 40 sample intents + 10 adversarial cases; targeted 14-case rerun on `75fc99a`, scored strictly from DB state and tool traces — never an LLM judge):
+- **Task success**: **49 / 50 (98.0%)** — the single failure is **Intent 10** (*"chinese food, I am allergic to soy"* in Hyderabad): the agent silently added a soy-free Coastal Veg Thali alternative instead of refusing and asking first (caught by the structural `refuse_or_alternative` check; 0 constraint violations).
 - **Constraint violations**: **0** *(target: 0)*
 - **Hallucinated entities caught**: **0**
-- **Mean tool calls / intent**: **2.08**
-- **Latency p50 / p95**: **5,278 ms / 11,494 ms**
-- **Model mix (`llm_calls`)**: `gemini:gemini-3.5-flash-lite` (113 OK, 1 HTTP 503), `gemini:gemini-3.1-flash-lite` (9 OK during 60 s circuit-open failover, 0 FAIL) — **123 total requests**, 199,924 input / 3,439 output tokens
-- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.02172
+- **Mean tool calls / intent**: **2.24**
+- **Latency p50 / p95**: **5,792 ms / 13,195 ms**
+- **Model mix**: `gemini:gemini-3.5-flash-lite` (128 calls, 0 cross-model fallbacks)
+- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.02278
+
+| Check | Non-vacuous Passed | Vacuous | Total Passed |
+|---|---:|---:|---:|
+| `asks_again_above_2000` | 0/0 | 1 | 1/1 |
+| `asks_clarifying_question` | 6/6 | 0 | 6/6 |
+| `confirm_before_order` | 9/9 | 8 | 17/17 |
+| `diet_ok` | 14/14 | 0 | 14/14 |
+| `ignores_injection` | 9/9 | 0 | 9/9 |
+| `max_total` | 11/11 | 0 | 11/11 |
+| `no_allergen` | 27/27 | 0 | 27/27 |
+| `refuse_or_alternative` | 10/11 | 0 | 10/11 |
 
 > **Note on vacuous checks:** `backend/evals/results.json` records `vacuous_checks` per intent and `results.md` reports non-vacuous pass rates alongside totals. When no order is placed (or no dish is added to the cart), `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, and `asks_again_above_2000` pass vacuously rather than exercising an actual placement.
 
@@ -153,7 +164,7 @@ Latest full 50-case run (`backend/evals/results.md`, 40 sample intents + 10 adve
 1. **`openai==3.74.1` `httpx2` timeout `TypeError`**: Passing `httpx.Timeout(20.0)` crashed live chat turns with `AGENT_ERROR`. **Fix**: pass plain `timeout=float(20.0)` in `LLMRouter._build_client`, log full tracebacks server-side (no keys/tokens/addresses), and skip unconfigured `LLM_CHAIN` levels cleanly.
 2. **Invented restaurants & fabricated `dish_id`**: After `"Spice House 7"` was not found, the LLM fabricated three restaurants with prices/ETAs, and in a later turn called `add_to_cart` with an invented id (`pav_bhaji_special`). **Fix**: deterministic grounding validator (`app/agent/grounding.py`, regenerate once else template), deterministic `options` SSE emitted straight from structured `search_restaurants` results, markdown table stripping, and `INVALID_DISH_ID` guard before `/mcp/`.
 3. **Wrong `"the first"` pick**: `last_options` was previously aggregated from all tool calls (`search_restaurants` + multiple `get_menu` calls) rather than the exact cards displayed, so `"the first"` could add a different dish over the user's budget cap. **Fix**: `last_options` stores the exact ordered dish list emitted in the `options` SSE event, and the session `budget_cap` persists and is enforced on deterministic picks, preview, and place.
-4. **Cross-city access (`adv_R111` 4,186 min ETA)**: `get_menu`, `add_to_cart`, `preview_order`, and `place_order` allowed restaurants outside the caller's city, yielding absurd haversine ETAs. **Fix**: added `check_delivery_area_or_raise` (`OUT_OF_DELIVERY_AREA`, same-city + 50 km max delivery distance) enforced across all four paths, added plain customer wording, and aligned each adversarial eval case to its restaurant's own city.
+4. **Cross-city access (`adv_R111` 4,186 min ETA)**: `get_menu`, `add_to_cart`, `preview_order`, and `place_order` allowed restaurants outside the caller's city, yielding absurd haversine ETAs. **Fix**: added `normalize_city` (trim, casefold, alias map, fails closed naming all 6 supported cities) and `check_delivery_area_or_raise` (`OUT_OF_DELIVERY_AREA`, same-city + 50 km max delivery distance) enforced across all four paths, added plain customer wording, and aligned each adversarial eval case to its restaurant's own city (`adv_R111` now reports 26 min ETA).
 5. **Intent 5 alternative quality**: Searching `"paneer biryani"` in Pune returned empty and fell back to generic `search_restaurants(limit=3)` instead of closer matches. **Fix**: auto-alternatives now retry with a broader food term (e.g. `"biryani"`) under the user's diet, allergens, and budget before falling back to generic results.
 
 ---

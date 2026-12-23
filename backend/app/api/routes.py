@@ -306,29 +306,65 @@ def cancel_user_order(
     return order_service.cancel_order(db, profile, order_id=order_id)
 
 
+async def build_order_sse_generator(
+    order_id: str,
+    profile: Profile,
+    db: Session,
+    *,
+    poll_interval: float = 2.0,
+    heartbeat_interval: float = 15.0,
+    max_duration_sec: float = 300.0,
+) -> AsyncGenerator[str, None]:
+    """Emit immediate status, status transitions, 15s heartbeats, and clean reconnect."""
+    import time
+
+    start = time.monotonic()
+    last_heartbeat = start
+    current = order_service.track_order(db, profile, order_id=order_id)
+    last_status = current["status"]
+    yield f"event: status\ndata: {json.dumps(current)}\n\n"
+    if current["status"] in {OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value}:
+        return
+
+    while True:
+        elapsed = time.monotonic() - start
+        if elapsed >= max_duration_sec:
+            yield f"event: reconnect\ndata: {json.dumps({'reason': 'max_duration'})}\n\n"
+            return
+
+        await asyncio.sleep(poll_interval)
+        current = order_service.track_order(db, profile, order_id=order_id)
+        now_m = time.monotonic()
+
+        if current["status"] != last_status:
+            last_status = current["status"]
+            last_heartbeat = now_m
+            yield f"event: status\ndata: {json.dumps(current)}\n\n"
+        elif now_m - last_heartbeat >= heartbeat_interval:
+            last_heartbeat = now_m
+            hb = {
+                "order_id": current["order_id"],
+                "status": current["status"],
+                "eta_minutes": current.get("eta_minutes"),
+                "remaining_minutes": current.get("remaining_minutes", current.get("eta_minutes")),
+            }
+            yield f"event: heartbeat\ndata: {json.dumps(hb)}\n\n"
+
+        if current["status"] in {OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value}:
+            return
+
+
 @router.get("/orders/{order_id}/events", tags=["orders"])
 async def stream_order_events(
     order_id: str,
     profile: Profile = Depends(get_current_profile),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """Server-Sent Events stream for live simulated order status."""
-    initial = order_service.track_order(db, profile, order_id=order_id)
-
-    async def event_gen() -> AsyncGenerator[str, None]:
-        last_status = None
-        current = initial
-        for _ in range(300):
-            if current["status"] != last_status:
-                last_status = current["status"]
-                yield f"event: status\ndata: {json.dumps(current)}\n\n"
-            if current["status"] in {OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value}:
-                break
-            await asyncio.sleep(2.0)
-            current = order_service.track_order(db, profile, order_id=order_id)
-
+    """Server-Sent Events stream for live simulated order status with 15s heartbeats."""
+    # Validate ownership/existence before starting stream
+    order_service.track_order(db, profile, order_id=order_id)
     return StreamingResponse(
-        event_gen(),
+        build_order_sse_generator(order_id, profile, db),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

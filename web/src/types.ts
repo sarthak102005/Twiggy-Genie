@@ -117,6 +117,7 @@ export interface OrderDetail {
   status: string;
   total: number;
   eta_minutes: number | null;
+  remaining_minutes?: number | null;
   placed_at: string;
   cancelled_at: string | null;
   timeline: Array<{ status: string; reached: boolean; at: string }>;

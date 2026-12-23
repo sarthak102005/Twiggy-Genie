@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { OrderDetail } from "../types";
 
 const STAGES = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"] as const;
+const BACKOFF_MS = [1000, 2000, 5000, 10000] as const;
 
 export function OrderTrackingCard({
   orderId,
@@ -12,30 +13,155 @@ export function OrderTrackingCard({
   onStatusChange?: (status: string) => void;
 }) {
   const [order, setOrder] = useState<OrderDetail | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
+  const esRef = useRef<EventSource | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const failCountRef = useRef<number>(0);
+  const doneRef = useRef<boolean>(false);
+
   useEffect(() => {
-    const es = new EventSource(`/api/orders/${encodeURIComponent(orderId)}/events`, {
-      withCredentials: true,
-    });
-    es.addEventListener("status", (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as OrderDetail;
-        setOrder(parsed);
-        onStatusChange?.(parsed.status);
-        if (parsed.status === "DELIVERED" || parsed.status === "CANCELLED") {
-          es.close();
-        }
-      } catch {
-        // ignore parse error
+    doneRef.current = false;
+    failCountRef.current = 0;
+
+    const clearTimers = () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
       }
-    });
-    es.onerror = () => {
-      setError("Live stream paused.");
-      es.close();
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
     };
-    return () => es.close();
+
+    const applyOrder = (next: OrderDetail) => {
+      setOrder(next);
+      setNotice(null);
+      setError(null);
+      onStatusChange?.(next.status);
+      if (next.status === "DELIVERED" || next.status === "CANCELLED") {
+        doneRef.current = true;
+        clearTimers();
+        esRef.current?.close();
+        esRef.current = null;
+      }
+    };
+
+    const fetchLatest = async () => {
+      try {
+        const latest = await api.getOrder(orderId);
+        applyOrder(latest);
+      } catch {
+        // Keep trying via reconnect/polling
+      }
+    };
+
+    const startPollingFallback = () => {
+      if (pollTimerRef.current !== null || doneRef.current) return;
+      setNotice("Reconnecting (polling every 10 s)...");
+      pollTimerRef.current = window.setInterval(() => {
+        if (!doneRef.current) void fetchLatest();
+      }, 10000);
+    };
+
+    const connect = () => {
+      if (doneRef.current) return;
+      esRef.current?.close();
+      const es = new EventSource(`/api/orders/${encodeURIComponent(orderId)}/events`, {
+        withCredentials: true,
+      });
+      esRef.current = es;
+
+      es.addEventListener("status", (ev) => {
+        failCountRef.current = 0;
+        clearTimers();
+        try {
+          applyOrder(JSON.parse((ev as MessageEvent).data) as OrderDetail);
+        } catch {
+          // ignore malformed event
+        }
+      });
+
+      es.addEventListener("heartbeat", (ev) => {
+        failCountRef.current = 0;
+        setNotice(null);
+        try {
+          const hb = JSON.parse((ev as MessageEvent).data) as {
+            status: string;
+            eta_minutes: number | null;
+            remaining_minutes?: number | null;
+          };
+          setOrder((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: hb.status,
+                  eta_minutes: hb.eta_minutes,
+                  remaining_minutes: hb.remaining_minutes ?? hb.eta_minutes,
+                }
+              : prev,
+          );
+          onStatusChange?.(hb.status);
+          if (hb.status === "DELIVERED" || hb.status === "CANCELLED") {
+            doneRef.current = true;
+            clearTimers();
+            es.close();
+          }
+        } catch {
+          // ignore malformed heartbeat
+        }
+      });
+
+      es.addEventListener("reconnect", () => {
+        es.close();
+        if (!doneRef.current) {
+          void fetchLatest();
+          retryTimerRef.current = window.setTimeout(connect, 500);
+        }
+      });
+
+      es.onerror = () => {
+        es.close();
+        if (doneRef.current) return;
+        const attempt = failCountRef.current;
+        failCountRef.current += 1;
+        setNotice("Reconnecting...");
+        if (attempt >= BACKOFF_MS.length) {
+          startPollingFallback();
+          return;
+        }
+        const delay = BACKOFF_MS[attempt];
+        retryTimerRef.current = window.setTimeout(() => {
+          void fetchLatest();
+          connect();
+        }, delay);
+      };
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && !doneRef.current) {
+        void fetchLatest();
+        if (!esRef.current || esRef.current.readyState === EventSource.CLOSED) {
+          failCountRef.current = 0;
+          connect();
+        }
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    connect();
+
+    return () => {
+      doneRef.current = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      clearTimers();
+      esRef.current?.close();
+      esRef.current = null;
+    };
   }, [orderId, onStatusChange]);
 
   const canCancel = order && (order.status === "PLACED" || order.status === "ACCEPTED");
@@ -58,7 +184,7 @@ export function OrderTrackingCard({
   if (!order && !error) {
     return (
       <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-500">
-        Loading live tracking...
+        {notice ?? "Loading live tracking..."}
       </div>
     );
   }
@@ -106,8 +232,11 @@ export function OrderTrackingCard({
       <div className="flex items-center justify-between text-xs text-slate-600">
         <span>
           Total: <strong>₹{order?.total ?? 0}</strong>
-          {order?.eta_minutes != null && order.status !== "DELIVERED" && order.status !== "CANCELLED"
-            ? ` · ETA ~${order.eta_minutes} min`
+          {order?.eta_minutes != null ? ` · ETA ${order.eta_minutes} min` : ""}
+          {order?.remaining_minutes != null &&
+          order.status !== "DELIVERED" &&
+          order.status !== "CANCELLED"
+            ? ` · ~${order.remaining_minutes} min remaining`
             : ""}
         </span>
         {canCancel && (
@@ -121,6 +250,7 @@ export function OrderTrackingCard({
           </button>
         )}
       </div>
+      {notice && <p className="text-xs text-amber-700">{notice}</p>}
       {error && <p className="text-xs text-red-600">{error}</p>}
     </div>
   );

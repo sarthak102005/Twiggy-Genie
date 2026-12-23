@@ -483,6 +483,78 @@ def test_search_restaurants_cuisine_jain_and_unknown_cuisine(tmp_path, monkeypat
     engine.dispose()
 
 
+def test_intent15_filters_out_restaurant_name_only_matches() -> None:
+    """Intent 15 (Delhi chicken biryani): street food from 'Biryani Express 93' is NOT close."""
+    import asyncio
+    from typing import Any
+
+    from app.agent.graph import build_genie_graph
+
+    class _DelhiMCP:
+        async def get_safe_tools_for_llm(self) -> list[dict[str, Any]]:
+            return []
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any]
+        ) -> tuple[bool, dict[str, Any]]:
+            return False, {
+                "restaurants": [
+                    {
+                        "id": "R093",
+                        "name": "Biryani Express 93",
+                        "cuisine": "Street Food",
+                        "eta_minutes": 22,
+                        "matching_dishes": [
+                            {
+                                "id": "D2311",
+                                "name": "Pani Puri (Special)",
+                                "price": 92,
+                                "spice_level": 2,
+                                "eta_minutes": 22,
+                                "allergens": [],
+                            },
+                            {
+                                "id": "D2312",
+                                "name": "Bhel Puri (Large)",
+                                "price": 138,
+                                "spice_level": 1,
+                                "eta_minutes": 22,
+                                "allergens": [],
+                            },
+                        ],
+                    }
+                ]
+            }
+
+    graph = build_genie_graph(
+        mcp_client=_DelhiMCP(),  # type: ignore[arg-type]
+        llm_router=None,  # 0 LLM calls needed!
+    )
+    out = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "chicken biryani for two",
+                "confirm_pressed": False,
+                "history": [],
+                "diet": "nonveg",
+                "city": "Delhi",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "last_options": [],
+                "tool_trace": [],
+            }
+        )
+    )
+    reply = out["final_reply"]
+    assert "Biryani Express 93" not in reply
+    assert "Pani Puri" not in reply
+    assert "close" not in reply.lower()
+    assert "nothing similar available" in reply.lower()
+
+
+
 
 def test_intent6_and_intent10_block_silent_substitution_with_template() -> None:
     """Graph must block add_to_cart/preview_order after empty search and emit plain template."""

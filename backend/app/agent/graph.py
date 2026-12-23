@@ -156,6 +156,28 @@ def _describe_not_found(
     return f"{raw} in {city}"
 
 
+def _filter_close_alternatives(payload: dict[str, Any], term: str) -> list[dict[str, Any]]:
+    """Keep only dishes whose OWN name or restaurant cuisine matches `term` (never rest name)."""
+    t_low = term.strip().lower()
+    if not t_low:
+        return []
+    filtered_rests: list[dict[str, Any]] = []
+    for r in payload.get("restaurants") or []:
+        cuisine_match = t_low in str(r.get("cuisine") or "").lower()
+        matching_dishes = [
+            d
+            for d in (r.get("matching_dishes") or [])
+            if cuisine_match or t_low in str(d.get("name") or "").lower()
+        ]
+        if matching_dishes:
+            filtered_rests.append({**r, "matching_dishes": matching_dishes})
+    if not filtered_rests:
+        return []
+    return extract_options_from_tool_result(
+        "search_restaurants", {"restaurants": filtered_rests}, max_options=5
+    )
+
+
 def _build_not_found_reply(label: str, alt_opts: list[dict[str, Any]]) -> str:
     """Deterministic reply stating plainly what wasn't found plus close alternatives only."""
     if not alt_opts:
@@ -598,10 +620,10 @@ def build_genie_graph(
             )
 
         alt_opts: list[dict[str, Any]] = []
-        if not a_err and (a_payload.get("restaurants") or []):
-            alt_opts = extract_options_from_tool_result(
-                "search_restaurants", a_payload, max_options=5
-            )
+        if not a_err and broader_term and (a_payload.get("restaurants") or []):
+            # Match dish name or restaurant cuisine ONLY — never restaurant name alone
+            # (prevents street food from "Biryani Express 93" appearing as "close" to biryani).
+            alt_opts = _filter_close_alternatives(a_payload, broader_term)
             if alt_opts:
                 await _emit("options", {"options": alt_opts})
 

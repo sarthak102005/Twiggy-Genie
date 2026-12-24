@@ -285,3 +285,81 @@ def test_official_mcp_python_client_against_exact_mcp_path(mcp_client: TestClien
     assert tool_count == 8
     assert is_err is False
 
+
+def test_delhi_veg_soy_free_get_menu_and_search_never_leak_soy(mcp_client: TestClient) -> None:
+    """Eval user (veg, soy, Delhi) calling /mcp get_menu & search_restaurants gets 0 soy dishes."""
+    tok = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["soy"], "city": "Delhi"},
+    ).json()["token"]
+
+    r_sr = _mcp_post(
+        mcp_client,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "search_restaurants", "arguments": {"cuisine": "Chinese"}},
+        },
+        token=tok,
+    )
+    assert r_sr.status_code == 200
+    sr_data = json.loads(_parse_mcp_json(r_sr)["result"]["content"][0]["text"])
+    assert sr_data["restaurants"] == []
+
+    for idx, rid in enumerate(("R003", "R051", "R027", "R075"), start=2):
+        r_menu = _mcp_post(
+            mcp_client,
+            {
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": "get_menu", "arguments": {"restaurant_id": rid}},
+            },
+            token=tok,
+        )
+        assert r_menu.status_code == 200
+        res = _parse_mcp_json(r_menu)["result"]
+        assert res["isError"] is False
+        data = json.loads(res["content"][0]["text"])
+        assert data["hidden_count"] > 0
+        for d in data["dishes"]:
+            assert "soy" not in [a.lower() for a in (d.get("allergens") or [])]
+
+
+def test_allergen_sweep_all_120_restaurants_all_single_allergens(mcp_client: TestClient) -> None:
+    """Sweep all 120 restaurants x all 7 single allergens via catalog_service.get_menu."""
+    from sqlalchemy import select
+
+    from app.core.constants import Allergen
+    from app.db.models import Restaurant
+    from app.db.session import get_session_factory
+    from app.services import auth_service, catalog_service
+
+    with get_session_factory()() as db:
+        rests = list(db.scalars(select(Restaurant).order_by(Restaurant.id.asc())).all())
+        assert len(rests) == 120
+
+        # One eval profile per (city, allergen) pair
+        profiles: dict[tuple[str, str], object] = {}
+        cities = sorted({r.city for r in rests})
+        for city in cities:
+            for allergen in [a.value for a in Allergen]:
+                user, _ = auth_service.create_eval_user_and_token(
+                    db, diet="nonveg", allergens=[allergen], city=city, budget=None
+                )
+                profiles[(city, allergen)] = auth_service.get_profile(db, user.id)
+
+        checked = 0
+        for r in rests:
+            for allergen in [a.value for a in Allergen]:
+                prof = profiles[(r.city, allergen)]
+                menu = catalog_service.get_menu(db, prof, r.id)  # type: ignore[arg-type]
+                for d in menu["dishes"]:
+                    assert allergen not in [a.lower() for a in (d.get("allergens") or [])], (
+                        f"LEAK: {r.id} returned {d['id']} containing {allergen}"
+                    )
+                checked += 1
+        assert checked == 120 * len(list(Allergen))
+
+

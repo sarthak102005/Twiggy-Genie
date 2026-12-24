@@ -9,6 +9,7 @@ Chain order comes from LLM_CHAIN env var (never hard-coded):
   6. no-LLM mode (returns None so the agent falls back to structured UI controls)
 """
 
+import asyncio
 import json
 import logging
 import time
@@ -32,6 +33,8 @@ PROVIDER_BASE_URLS: dict[str, str] = {
 }
 CIRCUIT_BREAKER_SECONDS = 60.0
 REQUEST_TIMEOUT_SECONDS = 20.0
+TURN_BUDGET_SECONDS = 35.0
+MAX_RETRY_AFTER_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -107,7 +110,7 @@ class CircuitBreaker:
     def trip(self, model_key: str, retry_after_seconds: float | None = None) -> None:
         delay = self.cooldown_seconds
         if retry_after_seconds is not None and retry_after_seconds > 0:
-            delay = min(max(retry_after_seconds, 1.0), 300.0)
+            delay = min(max(retry_after_seconds, 1.0), MAX_RETRY_AFTER_SECONDS)
         self._open_until[model_key] = time.monotonic() + delay
 
 
@@ -284,15 +287,28 @@ class LLMRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         preferred_provider: str | None = None,
+        deadline: float | None = None,
     ) -> LLMResponse | None:
-        """Try each available model in order; return None if falling through to no-LLM mode."""
+        """Try each available model in order; return None if budget spent or no-LLM mode."""
         chain = self._ordered_slots(preferred_provider)
         if not chain:
             return None
 
+        effective_deadline = (
+            deadline if deadline is not None else (time.monotonic() + TURN_BUDGET_SECONDS)
+        )
         last_reason: str | None = None
 
         for slot in chain:
+            remaining = effective_deadline - time.monotonic()
+            if remaining <= 0:
+                last_reason = "turn_budget_exhausted"
+                logger.warning(
+                    "Turn LLM budget exhausted (%.1fs); returning fallback",
+                    TURN_BUDGET_SECONDS,
+                )
+                return None
+
             api_key = _get_api_key(slot.provider)
             if not api_key:
                 last_reason = f"missing_key:{slot.provider}"
@@ -303,11 +319,17 @@ class LLMRouter:
 
             # Allow one retry on invalid tool JSON arguments per slot
             for attempt in range(2):
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    last_reason = "turn_budget_exhausted"
+                    return None
+                per_call_timeout = min(REQUEST_TIMEOUT_SECONDS, max(0.05, remaining))
                 start = time.perf_counter()
                 try:
                     adapted_msgs = _adapt_messages_for_provider(slot.provider, messages)
-                    content, tool_calls, in_tok, out_tok = await self._call_slot(
-                        slot, api_key, adapted_msgs, tools
+                    content, tool_calls, in_tok, out_tok = await asyncio.wait_for(
+                        self._call_slot(slot, api_key, adapted_msgs, tools),
+                        timeout=per_call_timeout,
                     )
                     latency_ms = int((time.perf_counter() - start) * 1000)
                     _log_llm_call(

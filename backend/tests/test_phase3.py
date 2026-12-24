@@ -74,6 +74,7 @@ class _FakeLLMRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         preferred_provider: str | None = None,
+        deadline: float | None = None,
     ) -> LLMResponse:
         self.calls += 1
         self.seen_tools = [t["function"]["name"] for t in tools]

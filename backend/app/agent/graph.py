@@ -46,7 +46,7 @@ from app.agent.options import (
     resolve_option_pick,
 )
 from app.core.errors import customer_message_for_code
-from app.llm.router import LLMRouter, ToolCallSpec, get_llm_router
+from app.llm.router import TURN_BUDGET_SECONDS, LLMRouter, ToolCallSpec, get_llm_router
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +103,7 @@ class AgentState(TypedDict, total=False):
     picked_option: dict[str, Any] | None
     picked_qty: int
     # Timing split (ms)
+    turn_deadline: float
     model_ms: int
     tool_ms: int
     retry_ms: int
@@ -363,6 +364,7 @@ def build_genie_graph(
             "model_ms": 0,
             "tool_ms": 0,
             "retry_ms": 0,
+            "turn_deadline": time.monotonic() + TURN_BUDGET_SECONDS,
             "messages": msgs,
             "pending_tool_calls": [],
             "model_calls": 0,
@@ -662,20 +664,43 @@ def build_genie_graph(
 
         safe_tools = await mcp_client.get_safe_tools_for_llm()
         t0 = time.perf_counter()
+        deadline = state.get("turn_deadline")
         resp = await router.complete(
             messages=state.get("messages") or [],
             tools=safe_tools,
             preferred_provider=state.get("preferred_provider"),
+            deadline=deadline,
         )
         call_ms = int((time.perf_counter() - t0) * 1000)
         is_retry = bool(state.get("regen_attempted", False))
         model_ms = int(state.get("model_ms", 0)) + (0 if is_retry else call_ms)
         retry_ms = int(state.get("retry_ms", 0)) + (call_ms if is_retry else 0)
         if resp is None:
-            reply = (
-                "AI models are temporarily unavailable right now (no-LLM mode). "
-                "You can keep ordering safely using the filter form and cart buttons."
-            )
+            budget_spent = deadline is not None and time.monotonic() >= float(deadline)
+            if budget_spent:
+                facts = collect_allowed_facts(
+                    tool_trace=state.get("tool_trace") or [],
+                    cart=state.get("cart"),
+                    pending_preview=state.get("pending_preview"),
+                    budget_cap=state.get("budget_cap"),
+                    default_budget=state.get("default_budget"),
+                )
+                template = build_grounded_template_reply(
+                    facts, user_text=state.get("user_text", "")
+                )
+                reply = (
+                    "The assistant is running slow right now. "
+                    + (
+                        template
+                        if facts.has_any_results
+                        else "Please try again or use the filter form and cart buttons."
+                    )
+                )
+            else:
+                reply = (
+                    "AI models are temporarily unavailable right now (no-LLM mode). "
+                    "You can keep ordering safely using the filter form and cart buttons."
+                )
             await _emit("token", {"text": reply})
             return {
                 "final_reply": reply,

@@ -6,9 +6,11 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -18,7 +20,7 @@ from app.agent.graph import build_genie_graph
 from app.agent.mcp_client import MCPHttpClient
 from app.api.deps import get_current_profile, get_current_user
 from app.core.config import get_settings
-from app.db.models import ChatMessage, ChatSession, Profile, User
+from app.db.models import CartItem, ChatMessage, ChatSession, Profile, User
 from app.db.session import get_db, get_session_factory
 from app.services import auth_service, cart_service
 
@@ -30,6 +32,23 @@ class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=2000)
     confirm: bool = False
     confirmation_id: str | None = None
+
+
+class ChatResetRequest(BaseModel):
+    clear_cart: bool = False
+
+
+def _check_same_origin(request: Request) -> None:
+    """Reject cross-origin browser POSTs on cookie-authenticated write endpoints."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    origin_host = (urlparse(origin).hostname or "").lower()
+    req_host = (request.url.hostname or "").lower()
+    app_host = (urlparse(get_settings().app_base_url).hostname or "").lower()
+    allowed = {h for h in (req_host, app_host, "localhost", "127.0.0.1") if h}
+    if origin_host not in allowed:
+        raise HTTPException(status_code=403, detail="Cross-origin request blocked")
 
 
 def _get_or_create_session(db: Session, user_id: str) -> ChatSession:
@@ -101,17 +120,37 @@ def _load_session_context(
 @router.get("/history")
 def get_chat_history(
     user: User = Depends(get_current_user),
+    profile: Profile = Depends(get_current_profile),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     sess = _get_or_create_session(db, user.id)
+    (
+        _,
+        _,
+        _,
+        _,
+        persisted_budget_cap,
+        persisted_allergens,
+    ) = _load_session_context(db, sess.id)
+    cart_snapshot = cart_service.build_cart_response(
+        db, profile, cart_service.get_or_create_cart(db, user.id)
+    )
     db.commit()
     msgs = db.scalars(
         select(ChatMessage)
         .where(ChatMessage.session_id == sess.id)
         .order_by(ChatMessage.created_at.asc())
     ).all()
+    eff_budget = cart_snapshot.get("budget_cap")
+    if eff_budget is None:
+        eff_budget = persisted_budget_cap
+    eff_allergens = sorted(
+        set(cart_snapshot.get("excluded_allergens") or []) | set(persisted_allergens)
+    )
     return {
         "session_id": sess.id,
+        "session_allergens": eff_allergens,
+        "budget_cap": eff_budget,
         "messages": [
             {
                 "id": m.id,
@@ -122,6 +161,64 @@ def get_chat_history(
             }
             for m in msgs
         ],
+    }
+
+
+@router.post("/reset")
+def reset_chat_session(
+    payload: ChatResetRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    profile: Profile = Depends(get_current_profile),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Start a fresh chat session and clear temporary session constraints.
+
+    Never modifies profile allergens/diet or placed orders.
+    Clears the cart only when clear_cart=True.
+    """
+    _check_same_origin(request)
+
+    prev = db.scalar(
+        select(ChatSession)
+        .where(ChatSession.user_id == user.id)
+        .order_by(ChatSession.updated_at.desc())
+    )
+    now = datetime.now(UTC)
+    if prev is not None and prev.updated_at is not None:
+        prev_ts = (
+            prev.updated_at
+            if prev.updated_at.tzinfo is not None
+            else prev.updated_at.replace(tzinfo=UTC)
+        )
+        if prev_ts >= now:
+            now = prev_ts + timedelta(milliseconds=1)
+
+    new_sess = ChatSession(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(new_sess)
+
+    cart = cart_service.get_or_create_cart(db, user.id)
+    cart.budget_cap = None
+    cart.excluded_allergens = []
+    if payload.clear_cart:
+        items = db.scalars(select(CartItem).where(CartItem.cart_id == cart.id)).all()
+        for it in items:
+            db.delete(it)
+        cart.restaurant_id = None
+    cart.version += 1
+    db.commit()
+    db.refresh(cart)
+
+    return {
+        "session_id": new_sess.id,
+        "session_allergens": [],
+        "budget_cap": None,
+        "cart": cart_service.build_cart_response(db, profile, cart),
     }
 
 
@@ -211,6 +308,8 @@ async def chat_stream(
         hallucinated_violations: list[str] = []
         models_used: list[str] = []
         no_llm_mode = False
+        out_session_allergens = list(effective_allergens)
+        out_budget_cap = effective_budget_cap
         model_ms = 0
         tool_ms = 0
         retry_ms = 0
@@ -220,6 +319,8 @@ async def chat_stream(
             hallucinated_violations = list(final_state.get("hallucinated_violations") or [])
             models_used = list(final_state.get("models_used") or [])
             no_llm_mode = bool(final_state.get("no_llm_mode", False))
+            out_session_allergens = list(final_state.get("session_allergens") or [])
+            out_budget_cap = final_state.get("budget_cap")
             model_ms = int(final_state.get("model_ms", 0))
             tool_ms = int(final_state.get("tool_ms", 0))
             retry_ms = int(final_state.get("retry_ms", 0))
@@ -269,6 +370,8 @@ async def chat_stream(
                         "hallucinated_violations": hallucinated_violations,
                         "models_used": models_used,
                         "no_llm_mode": no_llm_mode,
+                        "session_allergens": out_session_allergens,
+                        "budget_cap": out_budget_cap,
                         "model_ms": model_ms,
                         "tool_ms": tool_ms,
                         "retry_ms": retry_ms,

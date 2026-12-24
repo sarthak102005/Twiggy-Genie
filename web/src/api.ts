@@ -72,8 +72,20 @@ export const api = {
   getChatHistory: () =>
     req<{
       session_id: string;
+      session_allergens?: string[];
+      budget_cap?: number | null;
       messages: Array<{ id: string; role: "user" | "assistant"; content: string; tool_trace?: unknown[] }>;
     }>("/api/chat/history"),
+  resetChat: (clearCart: boolean) =>
+    req<{
+      session_id: string;
+      session_allergens: string[];
+      budget_cap: number | null;
+      cart: CartData;
+    }>("/api/chat/reset", {
+      method: "POST",
+      body: JSON.stringify({ clear_cart: clearCart }),
+    }),
 };
 
 export interface SSEEvent {

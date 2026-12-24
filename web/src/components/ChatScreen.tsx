@@ -83,6 +83,10 @@ export function ChatScreen({
   const [noLlmMode, setNoLlmMode] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [sessionAllergens, setSessionAllergens] = useState<string[]>([]);
+  const [sessionBudgetCap, setSessionBudgetCap] = useState<number | null>(null);
+  const [confirmNewOrder, setConfirmNewOrder] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -90,6 +94,8 @@ export function ChatScreen({
     api
       .getChatHistory()
       .then((h) => {
+        setSessionAllergens(Array.isArray(h.session_allergens) ? h.session_allergens : []);
+        setSessionBudgetCap(typeof h.budget_cap === "number" ? h.budget_cap : null);
         setMessages(
           h.messages.map((m) => ({
             id: m.id,
@@ -101,6 +107,26 @@ export function ChatScreen({
       })
       .catch(() => undefined);
   }, []);
+
+  const performReset = async (clearCart: boolean) => {
+    setResetting(true);
+    setChatError(null);
+    setCartError(null);
+    try {
+      const res = await api.resetChat(clearCart);
+      setCart(res.cart);
+      setMessages([]);
+      setPreview(null);
+      setHighValueTotal(null);
+      setSessionAllergens([]);
+      setSessionBudgetCap(null);
+      setConfirmNewOrder(false);
+    } catch (err) {
+      setChatError(formatFriendlyError(err));
+    } finally {
+      setResetting(false);
+    }
+  };
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -226,6 +252,12 @@ export function ChatScreen({
         } else if (event === "cart") {
           const nextCart = data as unknown as CartData;
           setCart(nextCart);
+          if (Array.isArray(nextCart.excluded_allergens)) {
+            setSessionAllergens(nextCart.excluded_allergens);
+          }
+          setSessionBudgetCap(
+            typeof nextCart.budget_cap === "number" ? nextCart.budget_cap : null,
+          );
           if (nextCart.total > 2000 && !preview) {
             // Will show high-value prompt if preview returns HIGH_VALUE_ACK_REQUIRED
           }
@@ -254,6 +286,12 @@ export function ChatScreen({
             setChatError(friendly);
           }
         } else if (event === "done") {
+          if (Array.isArray(data.session_allergens)) {
+            setSessionAllergens(data.session_allergens.map(String));
+          }
+          if ("budget_cap" in data) {
+            setSessionBudgetCap(typeof data.budget_cap === "number" ? data.budget_cap : null);
+          }
           if (data.no_llm_mode) {
             setNoLlmMode(true);
             setShowFilters(true);
@@ -286,14 +324,54 @@ export function ChatScreen({
             {profile.city} · <strong className="capitalize">{profile.diet}</strong>
             {profile.allergens.length > 0 && ` · No ${profile.allergens.join(", ")}`}
           </span>
-          <button
-            type="button"
-            onClick={() => setShowFilters((s) => !s)}
-            className="text-orange-700 font-medium hover:underline"
-          >
-            {showFilters ? "Hide filters" : "Filter mode"}
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              disabled={streaming || resetting}
+              onClick={() => {
+                if (cart && cart.items.length > 0) {
+                  setConfirmNewOrder(true);
+                } else {
+                  void performReset(false);
+                }
+              }}
+              className="text-slate-600 font-medium hover:text-slate-900 hover:underline disabled:opacity-40"
+            >
+              {resetting ? "Resetting..." : "New order"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowFilters((s) => !s)}
+              className="text-orange-700 font-medium hover:underline"
+            >
+              {showFilters ? "Hide filters" : "Filter mode"}
+            </button>
+          </div>
         </div>
+
+        {confirmNewOrder && (
+          <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-2 text-xs text-amber-900">
+            <span>This will clear your cart and start a new chat session.</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => setConfirmNewOrder(false)}
+                className="px-2.5 py-1 rounded border border-amber-300 bg-white hover:bg-amber-100 font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void performReset(true)}
+                className="px-2.5 py-1 rounded bg-orange-600 hover:bg-orange-700 text-white font-semibold disabled:opacity-50"
+              >
+                {resetting ? "Clearing..." : "Clear & start new"}
+              </button>
+            </div>
+          </div>
+        )}
 
         {(noLlmMode || showFilters) && (
           <div className="p-3 border-b border-slate-100">
@@ -537,6 +615,27 @@ export function ChatScreen({
           )}
           <div ref={endRef} />
         </div>
+
+        {(sessionAllergens.length > 0 || sessionBudgetCap != null) && (
+          <div
+            aria-label="Active session constraints"
+            className="px-3 pt-2 pb-1 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center gap-1.5"
+          >
+            {sessionAllergens.map((a) => (
+              <span
+                key={a}
+                className="inline-flex items-center rounded-full bg-orange-100 text-orange-800 px-2.5 py-0.5 text-[11px] font-medium"
+              >
+                No {a.replace("_", " ")}
+              </span>
+            ))}
+            {sessionBudgetCap != null && (
+              <span className="inline-flex items-center rounded-full bg-amber-100 text-amber-900 px-2.5 py-0.5 text-[11px] font-medium">
+                Under ₹{sessionBudgetCap}
+              </span>
+            )}
+          </div>
+        )}
 
         <form onSubmit={onSubmit} className="p-3 border-t border-slate-200 flex gap-2 bg-slate-50">
           <label htmlFor="chat-input" className="sr-only">

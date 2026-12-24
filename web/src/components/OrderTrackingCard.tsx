@@ -205,7 +205,7 @@ export function OrderTrackingCard({
       ? "#166534"
       : order?.status === "CANCELLED"
         ? "#991B1B"
-        : "#D9521B";
+        : "#C84714";
 
   return (
     <div className="rounded-card border border-line bg-surface p-4 shadow-soft space-y-3.5">

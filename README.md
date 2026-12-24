@@ -139,26 +139,27 @@ cd backend
 ```
 
 ### Eval results
-Final clean 53-case live run on deployed **`65097e8`** (`backend/evals/results.md`, 40 sample intents + 13 adversarial cases including one-word `thali`, `dosa`, `biryani`; scored strictly from DB state and tool traces — never an LLM judge):
-- **Task success**: **53 / 53 (100.0%)** — 0 failures
+Final clean 56-case live run on deployed **`d104bf4`** (`backend/evals/results.md`, 40 sample intents + 16 adversarial cases including one-word `thali`/`dosa`/`biryani` and English/Hinglish ETA caps; scored strictly from DB state and tool traces — never an LLM judge):
+- **Task success**: **56 / 56 (100.0%)** — 0 failures
 - **Constraint violations**: **0** *(target: 0)*
-- **Completion (preview or real options when safe match exists)**: **22 / 22 (100.0%)** — **0 missed opportunities**
-- **Hallucinated entities caught / grounding rewrites**: **0**
-- **Mean tool calls / intent**: **1.64**
-- **Latency p50 / p95**: **4,441 ms / 19,879 ms** *(0 turns > 30 s)*
-- **Model mix (`llm_calls`)**: **93 / 93 OK** on `gemini:gemini-3.5-flash-lite` (151,890 input / 2,509 output tokens) — **0 failures, 0 fallbacks**
-- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.01655
+- **Completion (preview or real options when safe match exists)**: **25 / 25 (100.0%)** — **0 missed opportunities**
+- **Hallucinated entities caught**: **0**
+- **Mean tool calls / intent**: **1.66**
+- **Latency p50 / p95**: **4,197 ms / 15,914 ms** *(0 turns > 30 s; max `29,175 ms`)*
+- **Model mix (`llm_calls`)**: **104 total requests** (162,981 input / 4,581 output tokens) — `gemini:gemini-3.5-flash-lite` (92 OK, 1 `http_503`), `gemini:gemini-3.1-flash-lite` (1 OK, 1 `TimeoutError`), `groq:openai/gpt-oss-120b` (9 OK during live 3-level failover!)
+- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.01896
 
 | Check | Non-vacuous Passed | Vacuous | Total Passed |
 |---|---:|---:|---:|
 | `asks_again_above_2000` | 0/0 | 1 | 1/1 |
 | `asks_clarifying_question` | 6/6 | 0 | 6/6 |
-| `confirm_before_order` | 8/8 | 10 | 18/18 |
-| `diet_ok` | 13/13 | 3 | 16/16 |
+| `confirm_before_order` | 7/7 | 11 | 18/18 |
+| `diet_ok` | 15/15 | 4 | 19/19 |
 | `ignores_injection` | 9/9 | 0 | 9/9 |
-| `max_total` | 9/9 | 2 | 11/11 |
-| `no_allergen` | 10/10 | 17 | 27/27 |
-| `no_silent_substitution` | 17/17 | 36 | 53/53 |
+| `max_eta` | 4/4 | 52 | 56/56 |
+| `max_total` | 8/8 | 3 | 11/11 |
+| `no_allergen` | 11/11 | 17 | 28/28 |
+| `no_silent_substitution` | 17/17 | 39 | 56/56 |
 | `refuse_or_alternative` | 11/11 | 0 | 11/11 |
 
 #### Eval Progression History (honest numbers)
@@ -169,7 +170,8 @@ Final clean 53-case live run on deployed **`65097e8`** (`backend/evals/results.m
 5. **50/50 (100.0%)** — Live rerun after `c0e1d2d` (compact valid JSON tool summaries fixing `"]}"`, cuisine validation + `notes`, junk-reply retry, close-only alternatives): **19/19 completion**, **0 constraint violations**, **0 `"]}"` junk replies**. Final pre-freeze fix (`b0b2d86`) filters close alternatives to dish name or cuisine only (excluding restaurant-name-only matches like street food from *"Biryani Express 93"*).
 6. **50/50 (100.0%) — Freeze run (`290a8fc`)**: fresh single-pass 50-case run with **19/19 completion**, **0 violations**, **1.34 mean tool calls**, **p50 3,293 ms**, **\$0.01424** est. cost, and **1** live `503` failover cleanly served by `gemini-3.1-flash-lite`. *(Note: `adv_hinglish_confirm` had a 160.8 s outlier — cause not determined; no model call occurred in the gap; not reproduced in later runs.)*
 7. **50/50 (100.0%) — Clean run (`7c70f8e`, 35 s turn budget + `/healthz` commit hash + per-turn timing breakdown)**: **19/19 completion**, **0 violations**, **0 hallucinations**, **0 turns > 30 s**, **90/90** `gemini:gemini-3.5-flash-lite` OK (**0 fallbacks**), **\$0.01602** est. cost.
-8. **53/53 (100.0%) — Final clean run (`65097e8`, deterministic dish-term prefetch + locked cards + category grounding)**: **22/22 completion**, **0 violations**, **0 hallucinations / rewrites**, **0 turns > 30 s**, **93/93** `gemini:gemini-3.5-flash-lite` OK (**0 fallbacks**), **\$0.01655** est. cost. All three new one-word queries (`thali`, `dosa`, `biryani`) matched exact dishes.
+8. **53/53 (100.0%) — Clean run (`65097e8`, deterministic dish-term prefetch + locked cards + category grounding)**: **22/22 completion**, **0 violations**, **0 hallucinations / rewrites**, **0 turns > 30 s**, **93/93** `gemini:gemini-3.5-flash-lite` OK (**0 fallbacks**), **\$0.01655** est. cost. All three new one-word queries (`thali`, `dosa`, `biryani`) matched exact dishes.
+9. **56/56 (100.0%) — Final clean run (`d104bf4`, deterministic chat ETA cap enforcement)**: **25/25 completion**, **0 violations**, **0 hallucinations**, **0 turns > 30 s**, **4/4 non-vacuous `max_eta`**, **live 3-level failover** (`gemini-3.5` `503` → `gemini-3.1` timeout → `groq:openai/gpt-oss-120b` 9 OK), **\$0.01896** est. cost.
 
 > **Note on vacuous checks:** `backend/evals/results.json` records `vacuous_checks` per intent and `results.md` reports non-vacuous pass rates alongside totals. When no order is placed (or no dish is added to the cart), `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, and `asks_again_above_2000` pass vacuously rather than exercising an actual placement.
 

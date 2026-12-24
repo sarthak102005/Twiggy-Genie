@@ -10,6 +10,15 @@ import type {
 } from "../types";
 import { NoLLMFilterPanel } from "./NoLLMFilterPanel";
 import { OrderTrackingCard } from "./OrderTrackingCard";
+import {
+  getSpeechRecognitionCtor,
+  isBareConfirmation,
+  readVoiceReadAloudPref,
+  speakReply,
+  stopSpeaking,
+  writeVoiceReadAloudPref,
+  type SpeechRecognitionLike,
+} from "../voice";
 
 /** Safe inline renderer: supports **bold** and line breaks only (no raw HTML). */
 function renderSafeMarkdown(text: string): ReactNode {
@@ -87,7 +96,52 @@ export function ChatScreen({
   const [sessionBudgetCap, setSessionBudgetCap] = useState<number | null>(null);
   const [confirmNewOrder, setConfirmNewOrder] = useState(false);
   const [resetting, setResetting] = useState(false);
+  // Browser-only voice ordering (Web Speech API)
+  const [voiceSupported] = useState(() => getSpeechRecognitionCtor() !== null);
+  const [listening, setListening] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [highlightConfirm, setHighlightConfirm] = useState(false);
+  const [pendingVoiceSend, setPendingVoiceSend] = useState<string | null>(null);
+  const [readAloud, setReadAloud] = useState(() => readVoiceReadAloudPref());
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const voiceTimerRef = useRef<number | null>(null);
+  const previewCardRef = useRef<HTMLDivElement | null>(null);
+  const readAloudRef = useRef(readAloud);
+  const previewRef = useRef(preview);
   const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    readAloudRef.current = readAloud;
+  }, [readAloud]);
+
+  useEffect(() => {
+    previewRef.current = preview;
+  }, [preview]);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      if (voiceTimerRef.current !== null) window.clearTimeout(voiceTimerRef.current);
+      stopSpeaking();
+    };
+  }, []);
+
+  const cancelVoiceCountdown = () => {
+    if (voiceTimerRef.current !== null) {
+      window.clearTimeout(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+    setPendingVoiceSend(null);
+  };
+
+  const toggleReadAloud = () => {
+    setReadAloud((prev) => {
+      const next = !prev;
+      writeVoiceReadAloudPref(next);
+      if (!next) stopSpeaking();
+      return next;
+    });
+  };
 
   useEffect(() => {
     api.getCart().then(setCart).catch(() => undefined);
@@ -185,6 +239,10 @@ export function ChatScreen({
     const display = opts?.label ?? text;
     if (!display && !opts?.confirm) return;
 
+    stopSpeaking();
+    cancelVoiceCountdown();
+    setVoiceNotice(null);
+    setHighlightConfirm(false);
     setChatError(null);
     setCartError(null);
     setHighValueTotal(null);
@@ -296,12 +354,98 @@ export function ChatScreen({
             setNoLlmMode(true);
             setShowFilters(true);
           }
+          if (readAloudRef.current && reply) {
+            speakReply(reply);
+          }
         }
       });
     } catch (err) {
       setChatError(err instanceof Error ? err.message : "Streaming failed");
     } finally {
       setStreaming(false);
+    }
+  };
+
+  const toggleMic = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+    stopSpeaking();
+    cancelVoiceCountdown();
+    setVoiceNotice(null);
+    setHighlightConfirm(false);
+    const rec = new Ctor();
+    rec.lang = "en-IN";
+    rec.interimResults = true;
+    rec.continuous = false;
+    let finalTranscript = "";
+    let sawError = false;
+
+    rec.onresult = (ev) => {
+      let interim = "";
+      let finals = "";
+      for (let i = 0; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const piece = res[0]?.transcript ?? "";
+        if (res.isFinal) finals += piece;
+        else interim += piece;
+      }
+      finalTranscript = finals.trim();
+      setInput((finalTranscript || interim).trim());
+    };
+
+    rec.onerror = (ev) => {
+      sawError = true;
+      setListening(false);
+      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+        setVoiceNotice("Microphone permission denied — allow mic access in your browser settings.");
+      } else {
+        setVoiceNotice("Didn't catch that — try again.");
+      }
+    };
+
+    rec.onend = () => {
+      setListening(false);
+      const spoken = finalTranscript.trim();
+      if (sawError) return;
+      if (!spoken) {
+        setVoiceNotice("Didn't catch that — try again.");
+        return;
+      }
+      // Safety rule: NEVER auto-send bare confirmations from voice
+      if (isBareConfirmation(spoken)) {
+        if (previewRef.current) {
+          setInput("");
+          setHighlightConfirm(true);
+          setVoiceNotice("Tap Confirm to place this order");
+          previewCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+          window.setTimeout(() => setHighlightConfirm(false), 3000);
+        } else {
+          setInput(spoken);
+        }
+        return;
+      }
+      // Auto-send non-confirmation transcript after visible 1.5 s cancellable countdown
+      setInput("");
+      setPendingVoiceSend(spoken);
+      voiceTimerRef.current = window.setTimeout(() => {
+        voiceTimerRef.current = null;
+        setPendingVoiceSend(null);
+        void send(spoken);
+      }, 1500);
+    };
+
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+      setListening(true);
+    } catch {
+      setListening(false);
+      setVoiceNotice("Didn't catch that — try again.");
     }
   };
 
@@ -325,6 +469,15 @@ export function ChatScreen({
             {profile.allergens.length > 0 && ` · No ${profile.allergens.join(", ")}`}
           </span>
           <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={toggleReadAloud}
+              aria-pressed={readAloud}
+              title={readAloud ? "Spoken replies on" : "Spoken replies off"}
+              className={`text-xs font-medium hover:underline ${readAloud ? "text-orange-700" : "text-slate-500"}`}
+            >
+              {readAloud ? "🔊 Voice on" : "🔇 Voice off"}
+            </button>
             <button
               type="button"
               disabled={streaming || resetting}
@@ -384,6 +537,15 @@ export function ChatScreen({
             <div className="text-center py-10 text-sm text-slate-500 space-y-2">
               <p className="font-medium text-slate-700">Ask Twiggy Genie what you’re craving</p>
               <p className="text-xs">Try: “spicy veg dish under 300” or “order from Spice House 7”</p>
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setInput("kuch spicy veg order karo")}
+                  className="inline-flex items-center rounded-full border border-orange-200 bg-orange-50 text-orange-800 px-3 py-1 text-xs font-medium hover:bg-orange-100"
+                >
+                  Say it: &apos;kuch spicy veg order karo&apos;
+                </button>
+              </div>
             </div>
           )}
 
@@ -515,7 +677,12 @@ export function ChatScreen({
           )}
 
           {(preview || (updatingCart && cart && cart.items.length > 0)) && (
-            <div className="rounded-xl border-2 border-orange-400 bg-orange-50 p-4 space-y-2.5">
+            <div
+              ref={previewCardRef}
+              className={`rounded-xl border-2 bg-orange-50 p-4 space-y-2.5 ${
+                highlightConfirm ? "border-amber-500 ring-4 ring-amber-200" : "border-orange-400"
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900">Order preview</h3>
                 <span className="text-xs font-semibold text-orange-800">
@@ -593,7 +760,9 @@ export function ChatScreen({
                         label: "Confirm order",
                       })
                     }
-                    className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-700 text-white disabled:opacity-50 flex items-center gap-1.5"
+                    className={`px-4 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-700 text-white disabled:opacity-50 flex items-center gap-1.5 ${
+                      highlightConfirm ? "ring-4 ring-amber-400 animate-pulse" : ""
+                    }`}
                   >
                     {updatingCart && (
                       <span
@@ -637,6 +806,37 @@ export function ChatScreen({
           </div>
         )}
 
+        {(listening || voiceNotice || pendingVoiceSend) && (
+          <div
+            role="status"
+            className="px-3 py-1.5 bg-slate-50 border-t border-slate-200 text-xs flex items-center justify-between gap-2"
+          >
+            {listening && (
+              <span className="inline-flex items-center gap-1.5 text-red-700 font-medium">
+                <span className="w-2 h-2 rounded-full bg-red-600 animate-pulse" aria-hidden="true" />
+                Listening (en-IN)...
+              </span>
+            )}
+            {!listening && pendingVoiceSend && (
+              <span className="text-slate-700 truncate">
+                Sending in 1.5s: <strong>{pendingVoiceSend}</strong>
+              </span>
+            )}
+            {!listening && !pendingVoiceSend && voiceNotice && (
+              <span className="text-amber-800 font-medium">{voiceNotice}</span>
+            )}
+            {pendingVoiceSend && (
+              <button
+                type="button"
+                onClick={cancelVoiceCountdown}
+                className="shrink-0 text-xs font-semibold text-orange-700 hover:underline"
+              >
+                Cancel
+              </button>
+            )}
+          </div>
+        )}
+
         <form onSubmit={onSubmit} className="p-3 border-t border-slate-200 flex gap-2 bg-slate-50">
           <label htmlFor="chat-input" className="sr-only">
             Message Twiggy Genie
@@ -650,6 +850,22 @@ export function ChatScreen({
             placeholder="Order spicy veg under ₹300..."
             className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-sm bg-white"
           />
+          {voiceSupported && (
+            <button
+              type="button"
+              disabled={streaming}
+              onClick={toggleMic}
+              aria-label={listening ? "Stop listening" : "Start voice input"}
+              aria-pressed={listening}
+              className={`px-3 py-2 rounded-xl border text-sm font-medium disabled:opacity-40 ${
+                listening
+                  ? "bg-red-600 border-red-600 text-white"
+                  : "bg-white border-slate-300 text-slate-700 hover:border-orange-400"
+              }`}
+            >
+              {listening ? "Stop" : "🎤"}
+            </button>
+          )}
           <button
             type="submit"
             disabled={streaming || !input.trim()}

@@ -17,7 +17,6 @@ import {
   MicIcon,
   PlusIcon,
   SendIcon,
-  ShieldIcon,
   StopIcon,
   VolumeIcon,
 } from "./Icons";
@@ -34,9 +33,13 @@ import {
   type SpeechRecognitionLike,
 } from "../voice";
 
-/** Safe inline renderer: supports **bold** and line breaks only (no raw HTML). */
+/** Safe inline renderer: strips backticks, formats UUID order IDs, supports **bold** and line breaks only. */
 function renderSafeMarkdown(text: string): ReactNode {
-  const lines = text.split("\n");
+  const cleaned = text
+    .replace(/Order ID:\s*`?([0-9a-f]{8})-[0-9a-f-]{27}`?/gi, "Order #$1")
+    .replace(/`([0-9a-f]{8})-[0-9a-f-]{27}`/gi, "Order #$1")
+    .replace(/`/g, "");
+  const lines = cleaned.split("\n");
   return lines.map((line, li) => {
     const parts = line.split(/(\*\*[^*]+\*\*)/g);
     return (
@@ -554,7 +557,6 @@ export function ChatScreen({
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <h2 className="text-sm font-bold text-ink">Live Cart</h2>
-        <span className="stat-chip">v{cart?.version ?? 1}</span>
       </div>
 
       {!cart || cart.items.length === 0 ? (
@@ -633,14 +635,17 @@ export function ChatScreen({
   );
 
   return (
-    <div className="max-w-[1440px] mx-auto px-2 pt-2 lg:px-5 lg:pt-1 grid lg:grid-cols-[260px_1fr_320px] gap-4">
+    <div className="max-w-[1440px] mx-auto px-2 pt-2 lg:px-5 lg:pt-1 grid lg:grid-cols-[310px_1fr_320px] gap-4 overflow-x-hidden">
       {/* Left Orders Sidebar (Desktop) */}
       <aside className="hidden lg:flex flex-col card-panel p-4 h-[calc(100vh-88px)] overflow-hidden">
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center justify-between gap-2 mb-3">
           <h2 className="text-sm font-bold text-ink">Recent orders</h2>
-          <span className="inline-flex items-center gap-1 rounded-full bg-safe-bg text-safe px-2 py-0.5 text-[10px] font-semibold">
-            <ShieldIcon className="w-3 h-3" /> Safe
-          </span>
+          {profile.allergens.length > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-allergen-bg text-allergen px-2.5 py-0.5 text-[10px] font-semibold truncate max-w-[160px]">
+              No {profile.allergens[0].replace("_", " ")}
+              {profile.allergens.length > 1 ? ` +${profile.allergens.length - 1}` : ""}
+            </span>
+          )}
         </div>
         <div className="flex-1 overflow-y-auto pr-0.5">
           <OrdersScreen compact />
@@ -649,13 +654,13 @@ export function ChatScreen({
 
       {/* Center Chat Panel */}
       <div className="flex flex-col card-panel min-h-[calc(100vh-92px)] lg:h-[calc(100vh-88px)] overflow-hidden">
-        {/* Top panel bar */}
+        {/* Top panel bar — title & profile line shown only on mobile (desktop header already shows them) */}
         <div className="px-4 py-3 border-b border-line flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 lg:invisible">
             <span className="lg:hidden w-8 h-8 rounded-xl bg-charcoal text-white flex items-center justify-center font-extrabold text-xs shrink-0">
               TG
             </span>
-            <div className="min-w-0">
+            <div className="min-w-0 lg:hidden">
               <p className="text-sm font-bold text-ink leading-tight truncate">Twiggy Genie</p>
               <p className="text-[11px] text-muted truncate">
                 {profile.city} · <span className="capitalize">{profile.diet}</span>
@@ -919,7 +924,7 @@ export function ChatScreen({
           {(preview || (updatingCart && cart && cart.items.length > 0)) && (
             <div
               ref={previewCardRef}
-              className={`rounded-card bg-charcoal text-white p-5 shadow-soft space-y-3.5 ${
+              className={`lg:static sticky bottom-0 z-10 rounded-card bg-charcoal text-white p-5 shadow-soft space-y-3.5 ${
                 highlightConfirm ? "ring-4 ring-action/60" : ""
               }`}
             >

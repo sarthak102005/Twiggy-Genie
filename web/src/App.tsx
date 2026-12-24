@@ -98,7 +98,7 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-page flex flex-col">
+    <div className="min-h-screen bg-page flex flex-col overflow-x-hidden">
       {/* Compact desktop header */}
       <header className="hidden lg:block px-5 pt-4 pb-2">
         <div className="max-w-[1440px] mx-auto flex items-center justify-between gap-4">

@@ -211,8 +211,8 @@ export function OrderTrackingCard({
     <div className="rounded-card border border-line bg-surface p-4 shadow-soft space-y-3.5">
       <div className="flex items-center gap-3.5">
         {/* SVG progress ring around ETA */}
-        <div className="relative w-14 h-14 shrink-0 flex items-center justify-center">
-          <svg viewBox="0 0 60 60" className="w-14 h-14 -rotate-90" aria-hidden="true">
+        <div className="relative w-16 h-16 shrink-0 flex items-center justify-center">
+          <svg viewBox="0 0 60 60" className="w-16 h-16 -rotate-90" aria-hidden="true">
             <circle cx="30" cy="30" r={r} fill="none" stroke="#E6E2DC" strokeWidth="5" />
             <circle
               cx="30"
@@ -237,7 +237,9 @@ export function OrderTrackingCard({
                 <span className="block text-xs font-extrabold text-ink">
                   {order?.remaining_minutes ?? order?.eta_minutes ?? "—"}
                 </span>
-                <span className="block text-[9px] text-muted">min</span>
+                <span className="block text-[8px] font-medium text-muted leading-none">
+                  min left
+                </span>
               </>
             )}
           </span>

@@ -79,31 +79,45 @@ export function OrdersScreen({ compact = false }: { compact?: boolean }) {
         {orders.map((o) => {
           const tile = getCuisineTile(o.restaurant_name, o.restaurant_name);
           const active = selectedId === o.order_id;
+          const placedDate = new Date(o.placed_at);
+          const placedLabel = Number.isNaN(placedDate.getTime())
+            ? ""
+            : placedDate.toLocaleString("en-IN", {
+                day: "numeric",
+                month: "short",
+                hour: "2-digit",
+                minute: "2-digit",
+              });
           return (
             <button
               key={o.order_id}
               type="button"
               onClick={() => setSelectedId(active ? null : o.order_id)}
-              className={`w-full text-left rounded-tile border p-3 flex items-center gap-3 transition ${
+              className={`w-full text-left rounded-tile border p-3 flex items-start gap-3 transition ${
                 active
                   ? "bg-surface-soft border-ink/30"
                   : "bg-surface border-line hover:bg-surface-soft"
               }`}
             >
-              <div className={`w-10 h-10 rounded-xl shrink-0 flex items-center justify-center ${tile.bg} ${tile.fg}`}>
+              <div className={`w-10 h-10 rounded-xl shrink-0 flex items-center justify-center mt-0.5 ${tile.bg} ${tile.fg}`}>
                 {tile.icon}
               </div>
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-semibold text-ink truncate">{o.restaurant_name}</p>
-                <p className="text-[11px] text-muted">
-                  #{o.order_id.slice(0, 8)} · ₹{o.total}
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="text-xs font-semibold text-ink leading-snug line-clamp-2">
+                  {o.restaurant_name}
                 </p>
+                <p className="text-[11px] text-muted">
+                  Order #{o.order_id.slice(0, 8)} · ₹{o.total}
+                  {placedLabel ? ` · ${placedLabel}` : ""}
+                </p>
+                <div>
+                  <span
+                    className={`inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full ${badgeClass(o.status)}`}
+                  >
+                    {o.status.replaceAll("_", " ")}
+                  </span>
+                </div>
               </div>
-              <span
-                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${badgeClass(o.status)}`}
-              >
-                {o.status.replaceAll("_", " ")}
-              </span>
             </button>
           );
         })}

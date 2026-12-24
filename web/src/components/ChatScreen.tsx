@@ -8,7 +8,21 @@ import type {
   Profile,
   ToolTraceEntry,
 } from "../types";
+import {
+  ClockIcon,
+  CloseIcon,
+  FilterIcon,
+  FlameIcon,
+  getCuisineTile,
+  MicIcon,
+  PlusIcon,
+  SendIcon,
+  ShieldIcon,
+  StopIcon,
+  VolumeIcon,
+} from "./Icons";
 import { NoLLMFilterPanel } from "./NoLLMFilterPanel";
+import { OrdersScreen } from "./OrdersScreen";
 import { OrderTrackingCard } from "./OrderTrackingCard";
 import {
   getSpeechRecognitionCtor,
@@ -38,6 +52,38 @@ function renderSafeMarkdown(text: string): ReactNode {
       </Fragment>
     );
   });
+}
+
+function humanizeToolEntry(t: ToolTraceEntry): string {
+  const args = t.arguments ?? {};
+  switch (t.tool) {
+    case "search_restaurants": {
+      const q = args.query ? `"${String(args.query)}"` : args.cuisine ? String(args.cuisine) : "dishes";
+      const bounds: string[] = [];
+      if (args.min_price != null) bounds.push(`min ₹${String(args.min_price)}`);
+      if (args.max_price != null) bounds.push(`max ₹${String(args.max_price)}`);
+      if (args.max_eta_min != null) bounds.push(`≤${String(args.max_eta_min)} min`);
+      return `Searched ${q}${bounds.length ? ` (${bounds.join(", ")})` : ""}`;
+    }
+    case "get_menu":
+      return `Checked menu for ${String(args.restaurant_id ?? "restaurant")}`;
+    case "add_to_cart":
+      return args.quantity === 0
+        ? `Removed ${String(args.dish_id ?? "item")} from cart`
+        : `Updated cart (${String(args.dish_id ?? "item")} × ${String(args.quantity ?? 1)})`;
+    case "view_cart":
+      return "Checked current cart";
+    case "preview_order":
+      return "Prepared order preview";
+    case "place_order":
+      return "Confirmed & placed order";
+    case "track_order":
+      return "Checked order status";
+    case "cancel_order":
+      return "Cancelled order";
+    default:
+      return t.tool.replaceAll("_", " ");
+  }
 }
 
 const FRIENDLY_ERRORS: Record<string, string> = {
@@ -76,9 +122,19 @@ function isDefaultAddress(addr: string): boolean {
 export function ChatScreen({
   profile,
   onOpenProfile,
+  onCartCountChange,
+  mobileCartOpen = false,
+  onCloseMobileCart,
+  onRegisterMic,
+  onVoiceStateChange,
 }: {
   profile: Profile;
   onOpenProfile?: () => void;
+  onCartCountChange?: (count: number) => void;
+  mobileCartOpen?: boolean;
+  onCloseMobileCart?: () => void;
+  onRegisterMic?: (fn: () => void) => void;
+  onVoiceStateChange?: (state: { supported: boolean; listening: boolean }) => void;
 }) {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
@@ -93,10 +149,12 @@ export function ChatScreen({
   const [showFilters, setShowFilters] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [sessionAllergens, setSessionAllergens] = useState<string[]>([]);
+  const [sessionMinPrice, setSessionMinPrice] = useState<number | null>(null);
   const [sessionBudgetCap, setSessionBudgetCap] = useState<number | null>(null);
+  const [sessionMaxEta, setSessionMaxEta] = useState<number | null>(null);
   const [confirmNewOrder, setConfirmNewOrder] = useState(false);
   const [resetting, setResetting] = useState(false);
-  // Browser-only voice ordering (Web Speech API)
+  // Browser-only voice ordering (Web Speech API) — kept strictly unchanged
   const [voiceSupported] = useState(() => getSpeechRecognitionCtor() !== null);
   const [listening, setListening] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
@@ -117,6 +175,15 @@ export function ChatScreen({
   useEffect(() => {
     previewRef.current = preview;
   }, [preview]);
+
+  useEffect(() => {
+    onVoiceStateChange?.({ supported: voiceSupported, listening });
+  }, [voiceSupported, listening, onVoiceStateChange]);
+
+  useEffect(() => {
+    const count = (cart?.items ?? []).reduce((sum, it) => sum + it.quantity, 0);
+    onCartCountChange?.(count);
+  }, [cart, onCartCountChange]);
 
   useEffect(() => {
     return () => {
@@ -148,8 +215,11 @@ export function ChatScreen({
     api
       .getChatHistory()
       .then((h) => {
+        const hist = h as unknown as Record<string, unknown>;
         setSessionAllergens(Array.isArray(h.session_allergens) ? h.session_allergens : []);
         setSessionBudgetCap(typeof h.budget_cap === "number" ? h.budget_cap : null);
+        setSessionMinPrice(typeof hist.min_price === "number" ? hist.min_price : null);
+        setSessionMaxEta(typeof hist.max_eta_min === "number" ? hist.max_eta_min : null);
         setMessages(
           h.messages.map((m) => ({
             id: m.id,
@@ -173,7 +243,9 @@ export function ChatScreen({
       setPreview(null);
       setHighValueTotal(null);
       setSessionAllergens([]);
+      setSessionMinPrice(null);
       setSessionBudgetCap(null);
+      setSessionMaxEta(null);
       setConfirmNewOrder(false);
     } catch (err) {
       setChatError(formatFriendlyError(err));
@@ -192,7 +264,7 @@ export function ChatScreen({
     setCartError(null);
     setHighValueTotal(null);
     setUpdatingCart(true);
-    setPreview(null); // Invalidate stale preview immediately until fresh preview arrives
+    setPreview(null);
     try {
       const nextCart = await api.mutateCart({ dish_id: dishId, quantity: clamped, mode: "set" });
       setCart(nextCart);
@@ -216,7 +288,6 @@ export function ChatScreen({
     }
   };
 
-  /** Only the explicit "Yes, confirm ₹X" button may send acknowledge_high_value=true. */
   const acknowledgeHighValue = async () => {
     setCartError(null);
     setUpdatingCart(true);
@@ -268,97 +339,101 @@ export function ChatScreen({
       await streamChat(
         { message: text, confirm: opts?.confirm, confirmation_id: opts?.confirmationId },
         ({ event, data }) => {
-        if (event === "token") {
-          reply += String(data.text ?? "");
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, content: reply } : m)),
-          );
-        } else if (event === "tool_start") {
-          trace.push({
-            tool: String(data.tool ?? ""),
-            arguments: (data.arguments ?? {}) as Record<string, unknown>,
-          });
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, toolTrace: [...trace] } : m)),
-          );
-        } else if (event === "tool_result") {
-          const tName = String(data.tool ?? "");
-          const isErr = Boolean(data.is_error);
-          const resultObj = data.result as Record<string, unknown> | undefined;
-          for (let i = trace.length - 1; i >= 0; i--) {
-            if (trace[i].tool === tName && trace[i].is_error === undefined) {
-              trace[i] = { ...trace[i], is_error: isErr, result: resultObj };
-              break;
+          if (event === "token") {
+            reply += String(data.text ?? "");
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, content: reply } : m)),
+            );
+          } else if (event === "tool_start") {
+            trace.push({
+              tool: String(data.tool ?? ""),
+              arguments: (data.arguments ?? {}) as Record<string, unknown>,
+            });
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, toolTrace: [...trace] } : m)),
+            );
+          } else if (event === "tool_result") {
+            const tName = String(data.tool ?? "");
+            const isErr = Boolean(data.is_error);
+            const resultObj = data.result as Record<string, unknown> | undefined;
+            for (let i = trace.length - 1; i >= 0; i--) {
+              if (trace[i].tool === tName && trace[i].is_error === undefined) {
+                trace[i] = { ...trace[i], is_error: isErr, result: resultObj };
+                break;
+              }
+            }
+            if (tName === "place_order" && !isErr && resultObj?.order_id) {
+              placedOrderId = String(resultObj.order_id);
+              setPreview(null);
+              setHighValueTotal(null);
+            }
+            if (tName === "preview_order" && isErr && resultObj?.code === "HIGH_VALUE_ACK_REQUIRED") {
+              const total = cart?.total ?? 0;
+              if (total > 2000) setHighValueTotal(total);
+            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, toolTrace: [...trace], orderId: placedOrderId ?? m.orderId }
+                  : m,
+              ),
+            );
+          } else if (event === "cart") {
+            const nextCart = data as unknown as CartData;
+            setCart(nextCart);
+            if (Array.isArray(nextCart.excluded_allergens)) {
+              setSessionAllergens(nextCart.excluded_allergens);
+            }
+            setSessionBudgetCap(
+              typeof nextCart.budget_cap === "number" ? nextCart.budget_cap : null,
+            );
+          } else if (event === "preview") {
+            setHighValueTotal(null);
+            setPreview(data as unknown as PreviewData);
+          } else if (event === "options") {
+            options = (data.options ?? []) as DishOption[];
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, options } : m)),
+            );
+          } else if (event === "error") {
+            const code = String(data.code ?? "");
+            const friendly =
+              FRIENDLY_ERRORS[code] ??
+              (typeof data.message === "string" &&
+              !data.message.includes("preview_order") &&
+              !data.message.includes("add_to_cart")
+                ? data.message
+                : "Something went wrong. Please review your cart and try again.");
+            if (code === "HIGH_VALUE_ACK_REQUIRED") {
+              const raw = String(data.message ?? "");
+              const m = raw.match(/₹(\d+)/);
+              setHighValueTotal(m ? Number(m[1]) : (cart?.total ?? 2001));
+            } else {
+              setChatError(friendly);
+            }
+          } else if (event === "done") {
+            if (Array.isArray(data.session_allergens)) {
+              setSessionAllergens(data.session_allergens.map(String));
+            }
+            if ("budget_cap" in data) {
+              setSessionBudgetCap(typeof data.budget_cap === "number" ? data.budget_cap : null);
+            }
+            if ("min_price" in data) {
+              setSessionMinPrice(typeof data.min_price === "number" ? data.min_price : null);
+            }
+            if ("max_eta_min" in data) {
+              setSessionMaxEta(typeof data.max_eta_min === "number" ? data.max_eta_min : null);
+            }
+            if (data.no_llm_mode) {
+              setNoLlmMode(true);
+              setShowFilters(true);
+            }
+            if (readAloudRef.current && reply) {
+              speakReply(reply);
             }
           }
-          if (tName === "place_order" && !isErr && resultObj?.order_id) {
-            placedOrderId = String(resultObj.order_id);
-            setPreview(null);
-            setHighValueTotal(null);
-          }
-          if (tName === "preview_order" && isErr && resultObj?.code === "HIGH_VALUE_ACK_REQUIRED") {
-            const total = cart?.total ?? 0;
-            if (total > 2000) setHighValueTotal(total);
-          }
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId
-                ? { ...m, toolTrace: [...trace], orderId: placedOrderId ?? m.orderId }
-                : m,
-            ),
-          );
-        } else if (event === "cart") {
-          const nextCart = data as unknown as CartData;
-          setCart(nextCart);
-          if (Array.isArray(nextCart.excluded_allergens)) {
-            setSessionAllergens(nextCart.excluded_allergens);
-          }
-          setSessionBudgetCap(
-            typeof nextCart.budget_cap === "number" ? nextCart.budget_cap : null,
-          );
-          if (nextCart.total > 2000 && !preview) {
-            // Will show high-value prompt if preview returns HIGH_VALUE_ACK_REQUIRED
-          }
-        } else if (event === "preview") {
-          setHighValueTotal(null);
-          setPreview(data as unknown as PreviewData);
-        } else if (event === "options") {
-          options = (data.options ?? []) as DishOption[];
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, options } : m)),
-          );
-        } else if (event === "error") {
-          const code = String(data.code ?? "");
-          const friendly =
-            FRIENDLY_ERRORS[code] ??
-            (typeof data.message === "string" &&
-            !data.message.includes("preview_order") &&
-            !data.message.includes("add_to_cart")
-              ? data.message
-              : "Something went wrong. Please review your cart and try again.");
-          if (code === "HIGH_VALUE_ACK_REQUIRED") {
-            const raw = String(data.message ?? "");
-            const m = raw.match(/₹(\d+)/);
-            setHighValueTotal(m ? Number(m[1]) : (cart?.total ?? 2001));
-          } else {
-            setChatError(friendly);
-          }
-        } else if (event === "done") {
-          if (Array.isArray(data.session_allergens)) {
-            setSessionAllergens(data.session_allergens.map(String));
-          }
-          if ("budget_cap" in data) {
-            setSessionBudgetCap(typeof data.budget_cap === "number" ? data.budget_cap : null);
-          }
-          if (data.no_llm_mode) {
-            setNoLlmMode(true);
-            setShowFilters(true);
-          }
-          if (readAloudRef.current && reply) {
-            speakReply(reply);
-          }
-        }
-      });
+        },
+      );
     } catch (err) {
       setChatError(err instanceof Error ? err.message : "Streaming failed");
     } finally {
@@ -449,6 +524,10 @@ export function ChatScreen({
     }
   };
 
+  useEffect(() => {
+    onRegisterMic?.(toggleMic);
+  });
+
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     const t = input.trim();
@@ -459,24 +538,151 @@ export function ChatScreen({
 
   const defaultAddr = isDefaultAddress(profile.address_text);
 
+  const priceChipLabel =
+    sessionMinPrice != null && sessionBudgetCap != null
+      ? `₹${sessionMinPrice}–₹${sessionBudgetCap}`
+      : sessionMinPrice != null
+        ? `Above ₹${sessionMinPrice}`
+        : sessionBudgetCap != null
+          ? `Under ₹${sessionBudgetCap}`
+          : null;
+
+  const hasConstraintChips =
+    sessionAllergens.length > 0 || priceChipLabel !== null || sessionMaxEta != null;
+
+  const cartPanelContent = (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-bold text-ink">Live Cart</h2>
+        <span className="stat-chip">v{cart?.version ?? 1}</span>
+      </div>
+
+      {!cart || cart.items.length === 0 ? (
+        <div className="py-10 text-center space-y-1.5">
+          <p className="text-xs font-semibold text-ink">Your cart is empty</p>
+          <p className="text-[11px] text-muted">Pick a dish card to add items safely.</p>
+        </div>
+      ) : (
+        <>
+          <p className="text-xs font-semibold text-ink truncate">{cart.restaurant_name}</p>
+          <ul className="text-xs space-y-2.5 border-y border-line py-3">
+            {cart.items.map((it) => (
+              <li key={it.dish_id} className="space-y-1.5">
+                <div className="flex justify-between gap-2">
+                  <span className="truncate font-medium text-ink">{it.name}</span>
+                  <span className="font-bold text-ink shrink-0">₹{it.line_total}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label={`Decrease quantity of ${it.name}`}
+                    disabled={updatingCart || streaming || it.quantity <= 1}
+                    onClick={() => void setItemQty(it.dish_id, it.quantity - 1)}
+                    className="w-7 h-7 rounded-lg border border-line bg-surface-soft text-xs font-bold text-ink disabled:opacity-40"
+                  >
+                    −
+                  </button>
+                  <span className="w-5 text-center font-semibold text-ink">{it.quantity}</span>
+                  <button
+                    type="button"
+                    aria-label={`Increase quantity of ${it.name}`}
+                    disabled={updatingCart || streaming || it.quantity >= 20}
+                    onClick={() => void setItemQty(it.dish_id, it.quantity + 1)}
+                    className="w-7 h-7 rounded-lg border border-line bg-surface-soft text-xs font-bold text-ink disabled:opacity-40"
+                  >
+                    +
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${it.name}`}
+                    disabled={updatingCart || streaming}
+                    onClick={() => void setItemQty(it.dish_id, 0)}
+                    className="ml-auto text-[11px] font-semibold text-blocked hover:underline disabled:opacity-40"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <div className="flex justify-between text-base font-extrabold text-ink">
+            <span>Total</span>
+            <span>₹{cart.total}</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {cart.eta_minutes != null && (
+              <span className="stat-chip">
+                <ClockIcon /> ~{cart.eta_minutes} min
+              </span>
+            )}
+            {cart.budget_cap != null && <span className="stat-chip">Cap ₹{cart.budget_cap}</span>}
+          </div>
+          {cart.warnings.map((w, i) => (
+            <p key={i} className="text-xs text-allergen bg-allergen-bg p-2.5 rounded-xl font-medium">
+              {w}
+            </p>
+          ))}
+        </>
+      )}
+      {cartError && (
+        <p role="alert" className="text-xs text-blocked bg-blocked-bg border border-blocked/20 rounded-xl p-2.5 font-medium">
+          {cartError}
+        </p>
+      )}
+    </div>
+  );
+
   return (
-    <div className="max-w-6xl mx-auto p-3 sm:p-4 grid lg:grid-cols-[1fr_340px] gap-4">
-      {/* Chat column */}
-      <div className="flex flex-col bg-white rounded-2xl border border-slate-200 min-h-[72vh] overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between text-xs text-slate-600">
-          <span>
-            {profile.city} · <strong className="capitalize">{profile.diet}</strong>
-            {profile.allergens.length > 0 && ` · No ${profile.allergens.join(", ")}`}
+    <div className="max-w-[1440px] mx-auto px-2 pt-2 lg:px-5 lg:pt-1 grid lg:grid-cols-[260px_1fr_320px] gap-4">
+      {/* Left Orders Sidebar (Desktop) */}
+      <aside className="hidden lg:flex flex-col card-panel p-4 h-[calc(100vh-88px)] overflow-hidden">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-sm font-bold text-ink">Recent orders</h2>
+          <span className="inline-flex items-center gap-1 rounded-full bg-safe-bg text-safe px-2 py-0.5 text-[10px] font-semibold">
+            <ShieldIcon className="w-3 h-3" /> Safe
           </span>
-          <div className="flex items-center gap-3">
+        </div>
+        <div className="flex-1 overflow-y-auto pr-0.5">
+          <OrdersScreen compact />
+        </div>
+      </aside>
+
+      {/* Center Chat Panel */}
+      <div className="flex flex-col card-panel min-h-[calc(100vh-92px)] lg:h-[calc(100vh-88px)] overflow-hidden">
+        {/* Top panel bar */}
+        <div className="px-4 py-3 border-b border-line flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="lg:hidden w-8 h-8 rounded-xl bg-charcoal text-white flex items-center justify-center font-extrabold text-xs shrink-0">
+              TG
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-ink leading-tight truncate">Twiggy Genie</p>
+              <p className="text-[11px] text-muted truncate">
+                {profile.city} · <span className="capitalize">{profile.diet}</span>
+                {profile.allergens.length > 0 ? ` · No ${profile.allergens.join(", ")}` : ""}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={toggleReadAloud}
               aria-pressed={readAloud}
+              aria-label={readAloud ? "Turn spoken replies off" : "Turn spoken replies on"}
               title={readAloud ? "Spoken replies on" : "Spoken replies off"}
-              className={`text-xs font-medium hover:underline ${readAloud ? "text-orange-700" : "text-slate-500"}`}
+              className={`icon-btn ${readAloud ? "border-action text-action bg-action/5" : "text-muted"}`}
             >
-              {readAloud ? "🔊 Voice on" : "🔇 Voice off"}
+              <VolumeIcon muted={!readAloud} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowFilters((s) => !s)}
+              aria-pressed={showFilters}
+              aria-label={showFilters ? "Hide filters" : "Open filter mode"}
+              title={showFilters ? "Hide filters" : "Filter mode"}
+              className={`icon-btn ${showFilters ? "border-charcoal bg-charcoal text-white" : "text-ink"}`}
+            >
+              <FilterIcon />
             </button>
             <button
               type="button"
@@ -488,29 +694,22 @@ export function ChatScreen({
                   void performReset(false);
                 }
               }}
-              className="text-slate-600 font-medium hover:text-slate-900 hover:underline disabled:opacity-40"
+              className="px-3 h-9 rounded-xl border border-line bg-surface hover:bg-surface-soft text-xs font-semibold text-ink disabled:opacity-40 transition"
             >
               {resetting ? "Resetting..." : "New order"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowFilters((s) => !s)}
-              className="text-orange-700 font-medium hover:underline"
-            >
-              {showFilters ? "Hide filters" : "Filter mode"}
             </button>
           </div>
         </div>
 
         {confirmNewOrder && (
-          <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-2 text-xs text-amber-900">
-            <span>This will clear your cart and start a new chat session.</span>
+          <div className="px-4 py-2.5 bg-allergen-bg border-b border-allergen/20 flex items-center justify-between gap-2 text-xs text-allergen">
+            <span className="font-medium">This will clear your cart and start a new chat session.</span>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 disabled={resetting}
                 onClick={() => setConfirmNewOrder(false)}
-                className="px-2.5 py-1 rounded border border-amber-300 bg-white hover:bg-amber-100 font-medium"
+                className="px-3 py-1 rounded-full border border-allergen/30 bg-surface text-ink font-semibold"
               >
                 Cancel
               </button>
@@ -518,7 +717,7 @@ export function ChatScreen({
                 type="button"
                 disabled={resetting}
                 onClick={() => void performReset(true)}
-                className="px-2.5 py-1 rounded bg-orange-600 hover:bg-orange-700 text-white font-semibold disabled:opacity-50"
+                className="px-3 py-1 rounded-full bg-action hover:bg-action-hover text-white font-semibold disabled:opacity-50"
               >
                 {resetting ? "Clearing..." : "Clear & start new"}
               </button>
@@ -527,21 +726,40 @@ export function ChatScreen({
         )}
 
         {(noLlmMode || showFilters) && (
-          <div className="p-3 border-b border-slate-100">
+          <div className="p-3 border-b border-line">
             <NoLLMFilterPanel onCartUpdate={setCart} />
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {/* Messages stream */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
           {messages.length === 0 && (
-            <div className="text-center py-10 text-sm text-slate-500 space-y-2">
-              <p className="font-medium text-slate-700">Ask Twiggy Genie what you’re craving</p>
-              <p className="text-xs">Try: “spicy veg dish under 300” or “order from Spice House 7”</p>
-              <div className="pt-1">
+            <div className="py-10 sm:py-14 max-w-lg mx-auto text-center space-y-5">
+              <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight leading-[1.12]">
+                <span className="text-ink block">Tell Genie what you’re craving</span>
+                <span className="text-muted font-semibold block mt-1">
+                  safe, fast, and confirmed.
+                </span>
+              </h1>
+              <div className="flex flex-wrap justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setInput("spicy veg dish under 300")}
+                  className="rounded-full border border-line bg-surface-soft hover:bg-line/50 text-ink px-4 py-2 text-xs font-semibold transition"
+                >
+                  Spicy veg dish under ₹300
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInput("thali between 300 and 500")}
+                  className="rounded-full border border-line bg-surface-soft hover:bg-line/50 text-ink px-4 py-2 text-xs font-semibold transition"
+                >
+                  Thali between ₹300 and ₹500
+                </button>
                 <button
                   type="button"
                   onClick={() => setInput("kuch spicy veg order karo")}
-                  className="inline-flex items-center rounded-full border border-orange-200 bg-orange-50 text-orange-800 px-3 py-1 text-xs font-medium hover:bg-orange-100"
+                  className="inline-flex items-center rounded-full border border-action/30 bg-action/10 text-ink px-4 py-2 text-xs font-semibold hover:bg-action/15 transition"
                 >
                   Say it: &apos;kuch spicy veg order karo&apos;
                 </button>
@@ -555,10 +773,10 @@ export function ChatScreen({
               className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}
             >
               <div
-                className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-sm whitespace-pre-wrap ${
+                className={`max-w-[88%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
                   m.role === "user"
-                    ? "bg-orange-600 text-white"
-                    : "bg-slate-100 text-slate-900"
+                    ? "bg-charcoal text-white rounded-br-md"
+                    : "bg-surface-soft text-ink border border-line rounded-bl-md"
                 }`}
               >
                 {m.content
@@ -569,23 +787,23 @@ export function ChatScreen({
               </div>
 
               {m.toolTrace && m.toolTrace.length > 0 && (
-                <details className="mt-1.5 max-w-[88%] text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
-                  <summary className="cursor-pointer font-medium select-none">
-                    Tool trace ({m.toolTrace.length})
+                <details className="mt-1.5 max-w-[88%] text-xs text-muted bg-surface border border-line rounded-2xl px-3 py-1.5">
+                  <summary className="cursor-pointer font-semibold text-ink select-none">
+                    Steps ({m.toolTrace.length})
                   </summary>
-                  <ul className="mt-1.5 space-y-1">
+                  <ul className="mt-2 space-y-1.5 pb-1">
                     {m.toolTrace.map((t, idx) => (
-                      <li key={idx} className="font-mono text-[11px] break-all">
+                      <li key={idx} className="flex items-start gap-2 text-[11px]">
                         <span
-                          className={
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
                             t.is_error
-                              ? "text-red-600 font-semibold"
-                              : "text-emerald-700 font-semibold"
-                          }
+                              ? "bg-blocked-bg text-blocked"
+                              : "bg-safe-bg text-safe"
+                          }`}
                         >
-                          {t.is_error ? "ERR" : "OK"}
-                        </span>{" "}
-                        {t.tool}({JSON.stringify(t.arguments ?? {})})
+                          {t.is_error ? "Blocked" : "OK"}
+                        </span>
+                        <span className="text-ink">{humanizeToolEntry(t)}</span>
                       </li>
                     ))}
                   </ul>
@@ -593,40 +811,61 @@ export function ChatScreen({
               )}
 
               {m.options && m.options.length > 0 && (
-                <div className="mt-2 grid sm:grid-cols-2 gap-2 w-full max-w-[92%]">
-                  {m.options.map((opt) => (
-                    <button
-                      key={opt.dish_id}
-                      type="button"
-                      disabled={streaming}
-                      onClick={() =>
-                        void send(`add ${opt.dish_id}`, {
-                          label: `${opt.name} from ${opt.restaurant_name}`,
-                        })
-                      }
-                      className="text-left bg-white border border-slate-200 hover:border-orange-400 rounded-xl p-2.5 transition disabled:opacity-50"
-                    >
-                      <p className="text-xs font-semibold text-slate-900">{opt.name}</p>
-                      <p className="text-[11px] text-slate-600">{opt.restaurant_name}</p>
-                      <p className="text-[11px] text-slate-700 mt-1">
-                        ₹{opt.price}
-                        {opt.spice_level != null ? ` · spice ${opt.spice_level}/5` : ""}
-                        {opt.eta_minutes != null ? ` · ${opt.eta_minutes}m` : ""}
-                        {" · "}
-                        <span className="font-mono text-slate-400">{opt.dish_id}</span>
-                      </p>
-                      {opt.allergens && opt.allergens.length > 0 && (
-                        <p className="text-[10px] text-amber-700 mt-0.5">
-                          Contains: {opt.allergens.map((a) => a.replace("_", " ")).join(", ")}
-                        </p>
-                      )}
-                    </button>
-                  ))}
+                <div className="mt-2.5 grid sm:grid-cols-2 gap-2.5 w-full max-w-[96%]">
+                  {m.options.map((opt) => {
+                    const tile = getCuisineTile(opt.name, opt.restaurant_name);
+                    return (
+                      <button
+                        key={opt.dish_id}
+                        type="button"
+                        disabled={streaming}
+                        onClick={() =>
+                          void send(`add ${opt.dish_id}`, {
+                            label: `${opt.name} from ${opt.restaurant_name}`,
+                          })
+                        }
+                        className="group text-left bg-surface border border-line hover:border-ink/40 rounded-card p-3.5 shadow-soft transition disabled:opacity-50 flex gap-3"
+                      >
+                        <div
+                          className={`w-12 h-12 rounded-tile shrink-0 flex items-center justify-center ${tile.bg} ${tile.fg}`}
+                        >
+                          {tile.icon}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-xs font-bold text-ink truncate">{opt.name}</p>
+                            <span className="text-[10px] font-mono text-muted shrink-0">
+                              {opt.dish_id}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-muted truncate">{opt.restaurant_name}</p>
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <span className="stat-chip font-bold">₹{opt.price}</span>
+                            {opt.spice_level != null && (
+                              <span className="stat-chip">
+                                <FlameIcon /> {opt.spice_level}/5
+                              </span>
+                            )}
+                            {opt.eta_minutes != null && (
+                              <span className="stat-chip">
+                                <ClockIcon /> {opt.eta_minutes}m
+                              </span>
+                            )}
+                            {opt.allergens && opt.allergens.length > 0 && (
+                              <span className="inline-flex items-center rounded-full bg-allergen-bg text-allergen px-2 py-0.5 text-[10px] font-semibold">
+                                Contains {opt.allergens.map((a) => a.replace("_", " ")).join(", ")}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
               {m.orderId && (
-                <div className="mt-2 w-full max-w-[92%]">
+                <div className="mt-2.5 w-full max-w-[96%]">
                   <OrderTrackingCard orderId={m.orderId} />
                 </div>
               )}
@@ -634,14 +873,14 @@ export function ChatScreen({
           ))}
 
           {defaultAddr && !addrNoticeDismissed && (
-            <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-              <span>
+            <div className="text-xs text-allergen bg-allergen-bg border border-allergen/25 rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span className="font-medium">
                 Using default delivery address.{" "}
                 {onOpenProfile && (
                   <button
                     type="button"
                     onClick={onOpenProfile}
-                    className="underline font-semibold hover:text-amber-950"
+                    className="underline font-bold"
                   >
                     Update in Profile
                   </button>
@@ -651,17 +890,17 @@ export function ChatScreen({
                 type="button"
                 aria-label="Dismiss address notice"
                 onClick={() => setAddrNoticeDismissed(true)}
-                className="text-amber-700 hover:text-amber-950 font-bold px-1"
+                className="p-1 text-allergen hover:opacity-70"
               >
-                ×
+                <CloseIcon className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
 
           {highValueTotal !== null && (
-            <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-4 space-y-2">
-              <h3 className="text-sm font-bold text-amber-900">High-value order confirmation</h3>
-              <p className="text-xs text-amber-800">
+            <div className="rounded-card border-2 border-allergen/40 bg-allergen-bg p-4 space-y-2.5">
+              <h3 className="text-sm font-bold text-allergen">High-value order confirmation</h3>
+              <p className="text-xs text-ink">
                 Your order total (<strong>₹{highValueTotal}</strong>) exceeds ₹2,000. Please
                 confirm this amount explicitly before generating your final order preview.
               </p>
@@ -669,53 +908,58 @@ export function ChatScreen({
                 type="button"
                 disabled={updatingCart || streaming}
                 onClick={() => void acknowledgeHighValue()}
-                className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
+                className="px-4 py-2 text-xs font-semibold rounded-full bg-action hover:bg-action-hover text-white disabled:opacity-50"
               >
                 {updatingCart ? "Confirming..." : `Yes, confirm ₹${highValueTotal}`}
               </button>
             </div>
           )}
 
+          {/* Dark charcoal Order Preview Card with orange Confirm & place button */}
           {(preview || (updatingCart && cart && cart.items.length > 0)) && (
             <div
               ref={previewCardRef}
-              className={`rounded-xl border-2 bg-orange-50 p-4 space-y-2.5 ${
-                highlightConfirm ? "border-amber-500 ring-4 ring-amber-200" : "border-orange-400"
+              className={`rounded-card bg-charcoal text-white p-5 shadow-soft space-y-3.5 ${
+                highlightConfirm ? "ring-4 ring-action/60" : ""
               }`}
             >
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-slate-900">Order preview</h3>
-                <span className="text-xs font-semibold text-orange-800">
-                  {updatingCart ? "Updating..." : `ETA ~${preview?.eta_minutes ?? 0} min`}
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Order preview</h3>
+                  {preview && (
+                    <p className="text-xs text-charcoal-muted mt-0.5">
+                      <strong className="text-white">{preview.snapshot.restaurant_name}</strong> →{" "}
+                      {preview.snapshot.address_snapshot}
+                    </p>
+                  )}
+                </div>
+                <span className="inline-flex items-center gap-1 rounded-full bg-charcoal-soft text-white px-2.5 py-1 text-[11px] font-semibold shrink-0">
+                  <ClockIcon />
+                  {updatingCart ? "Updating..." : `~${preview?.eta_minutes ?? 0} min`}
                 </span>
               </div>
-              {preview && (
-                <p className="text-xs text-slate-700">
-                  <strong>{preview.snapshot.restaurant_name}</strong> →{" "}
-                  {preview.snapshot.address_snapshot}
-                </p>
-              )}
-              <ul className="text-xs space-y-1.5 border-y border-orange-200 py-2">
+
+              <ul className="text-xs space-y-2 border-y border-white/10 py-3">
                 {(preview?.snapshot.items ?? cart?.items ?? []).map((it) => (
                   <li key={it.dish_id} className="flex items-center justify-between gap-2">
-                    <span className="truncate">{it.name}</span>
+                    <span className="truncate text-white font-medium">{it.name}</span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         aria-label={`Decrease quantity of ${it.name}`}
                         disabled={updatingCart || streaming || it.quantity <= 1}
                         onClick={() => void setItemQty(it.dish_id, it.quantity - 1)}
-                        className="w-6 h-6 rounded border border-slate-300 bg-white text-xs font-bold disabled:opacity-40"
+                        className="w-7 h-7 rounded-lg bg-charcoal-soft text-white text-xs font-bold disabled:opacity-40"
                       >
                         −
                       </button>
-                      <span className="w-5 text-center font-medium">{it.quantity}</span>
+                      <span className="w-5 text-center font-semibold">{it.quantity}</span>
                       <button
                         type="button"
                         aria-label={`Increase quantity of ${it.name}`}
                         disabled={updatingCart || streaming || it.quantity >= 20}
                         onClick={() => void setItemQty(it.dish_id, it.quantity + 1)}
-                        className="w-6 h-6 rounded border border-slate-300 bg-white text-xs font-bold disabled:opacity-40"
+                        className="w-7 h-7 rounded-lg bg-charcoal-soft text-white text-xs font-bold disabled:opacity-40"
                       >
                         +
                       </button>
@@ -724,19 +968,25 @@ export function ChatScreen({
                         aria-label={`Remove ${it.name}`}
                         disabled={updatingCart || streaming}
                         onClick={() => void setItemQty(it.dish_id, 0)}
-                        className="w-6 h-6 rounded border border-red-200 bg-white text-red-600 text-xs disabled:opacity-40"
+                        className="w-7 h-7 rounded-lg bg-white/10 hover:bg-blocked text-white text-xs disabled:opacity-40"
                       >
                         ×
                       </button>
-                      <span className="w-12 text-right font-medium">₹{it.line_total}</span>
+                      <span className="w-12 text-right font-bold">₹{it.line_total}</span>
                     </div>
                   </li>
                 ))}
               </ul>
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-bold">
-                  Total: ₹{preview?.total ?? cart?.total ?? 0}
-                </span>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span className="block text-[10px] uppercase tracking-wider text-charcoal-muted">
+                    Total
+                  </span>
+                  <span className="text-xl font-extrabold text-white">
+                    ₹{preview?.total ?? cart?.total ?? 0}
+                  </span>
+                </div>
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -746,7 +996,7 @@ export function ChatScreen({
                       setHighValueTotal(null);
                       void send("cancel", { label: "Cancel" });
                     }}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50"
+                    className="px-4 py-2 text-xs font-semibold rounded-full bg-charcoal-soft hover:bg-white/15 text-white disabled:opacity-50"
                   >
                     Cancel
                   </button>
@@ -760,8 +1010,8 @@ export function ChatScreen({
                         label: "Confirm order",
                       })
                     }
-                    className={`px-4 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-700 text-white disabled:opacity-50 flex items-center gap-1.5 ${
-                      highlightConfirm ? "ring-4 ring-amber-400 animate-pulse" : ""
+                    className={`px-5 py-2 text-xs font-semibold rounded-full bg-action hover:bg-action-hover text-white disabled:opacity-50 flex items-center gap-1.5 ${
+                      highlightConfirm ? "ring-4 ring-white/50 animate-pulse" : ""
                     }`}
                   >
                     {updatingCart && (
@@ -778,58 +1028,61 @@ export function ChatScreen({
           )}
 
           {(chatError || cartError) && (
-            <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2">
+            <p role="alert" className="text-xs text-blocked bg-blocked-bg border border-blocked/20 rounded-2xl px-3.5 py-2.5 font-medium">
               {cartError || chatError}
             </p>
           )}
           <div ref={endRef} />
         </div>
 
-        {(sessionAllergens.length > 0 || sessionBudgetCap != null) && (
+        {/* Active session constraint chips above input */}
+        {hasConstraintChips && (
           <div
             aria-label="Active session constraints"
-            className="px-3 pt-2 pb-1 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center gap-1.5"
+            className="px-4 pt-2.5 pb-1 bg-surface border-t border-line flex flex-wrap items-center gap-1.5"
           >
             {sessionAllergens.map((a) => (
               <span
                 key={a}
-                className="inline-flex items-center rounded-full bg-orange-100 text-orange-800 px-2.5 py-0.5 text-[11px] font-medium"
+                className="inline-flex items-center rounded-full bg-allergen-bg text-allergen px-2.5 py-0.5 text-[11px] font-semibold"
               >
                 No {a.replace("_", " ")}
               </span>
             ))}
-            {sessionBudgetCap != null && (
-              <span className="inline-flex items-center rounded-full bg-amber-100 text-amber-900 px-2.5 py-0.5 text-[11px] font-medium">
-                Under ₹{sessionBudgetCap}
+            {priceChipLabel && <span className="stat-chip">{priceChipLabel}</span>}
+            {sessionMaxEta != null && (
+              <span className="stat-chip">
+                <ClockIcon /> Within {sessionMaxEta} min
               </span>
             )}
           </div>
         )}
 
+        {/* Voice status bar (exact existing behaviour) */}
         {(listening || voiceNotice || pendingVoiceSend) && (
           <div
             role="status"
-            className="px-3 py-1.5 bg-slate-50 border-t border-slate-200 text-xs flex items-center justify-between gap-2"
+            className="px-4 py-2 bg-surface-soft border-t border-line text-xs flex items-center justify-between gap-2"
           >
             {listening && (
-              <span className="inline-flex items-center gap-1.5 text-red-700 font-medium">
-                <span className="w-2 h-2 rounded-full bg-red-600 animate-pulse" aria-hidden="true" />
+              <span className="inline-flex items-center gap-1.5 text-blocked font-semibold">
+                <span className="w-2 h-2 rounded-full bg-blocked animate-pulse" aria-hidden="true" />
                 Listening (en-IN)...
               </span>
             )}
             {!listening && pendingVoiceSend && (
-              <span className="text-slate-700 truncate">
+              <span className="text-ink truncate">
                 Sending in 1.5s: <strong>{pendingVoiceSend}</strong>
               </span>
             )}
             {!listening && !pendingVoiceSend && voiceNotice && (
-              <span className="text-amber-800 font-medium">{voiceNotice}</span>
+              <span className="text-allergen font-semibold">{voiceNotice}</span>
             )}
             {pendingVoiceSend && (
               <button
                 type="button"
                 onClick={cancelVoiceCountdown}
-                className="shrink-0 text-xs font-semibold text-orange-700 hover:underline"
+                className="shrink-0 text-xs font-bold text-action hover:underline"
               >
                 Cancel
               </button>
@@ -837,7 +1090,8 @@ export function ChatScreen({
           </div>
         )}
 
-        <form onSubmit={onSubmit} className="p-3 border-t border-slate-200 flex gap-2 bg-slate-50">
+        {/* Input bar */}
+        <form onSubmit={onSubmit} className="p-3 border-t border-line flex items-center gap-2 bg-surface">
           <label htmlFor="chat-input" className="sr-only">
             Message Twiggy Genie
           </label>
@@ -848,7 +1102,7 @@ export function ChatScreen({
             disabled={streaming}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Order spicy veg under ₹300..."
-            className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-sm bg-white"
+            className="flex-1 rounded-full border border-line bg-surface-soft px-4 py-2.5 text-sm text-ink placeholder:text-muted"
           />
           {voiceSupported && (
             <button
@@ -857,100 +1111,56 @@ export function ChatScreen({
               onClick={toggleMic}
               aria-label={listening ? "Stop listening" : "Start voice input"}
               aria-pressed={listening}
-              className={`px-3 py-2 rounded-xl border text-sm font-medium disabled:opacity-40 ${
+              className={`hidden lg:inline-flex items-center justify-center w-10 h-10 rounded-full border transition disabled:opacity-40 ${
                 listening
-                  ? "bg-red-600 border-red-600 text-white"
-                  : "bg-white border-slate-300 text-slate-700 hover:border-orange-400"
+                  ? "bg-blocked border-blocked text-white"
+                  : "bg-charcoal border-charcoal text-white hover:bg-charcoal-soft"
               }`}
             >
-              {listening ? "Stop" : "🎤"}
+              {listening ? <StopIcon className="w-4 h-4" /> : <MicIcon className="w-4 h-4" />}
             </button>
           )}
           <button
             type="submit"
             disabled={streaming || !input.trim()}
-            className="bg-orange-600 hover:bg-orange-700 disabled:opacity-40 text-white text-sm font-medium px-4 py-2 rounded-xl"
+            aria-label="Send message"
+            className="inline-flex items-center justify-center gap-1.5 bg-action hover:bg-action-hover disabled:opacity-40 text-white text-sm font-semibold px-4 h-10 rounded-full transition"
           >
-            {streaming ? "..." : "Send"}
+            <SendIcon className="w-4 h-4" />
+            <span className="hidden sm:inline">{streaming ? "..." : "Send"}</span>
           </button>
         </form>
       </div>
 
-      {/* Live Cart Panel */}
-      <aside className="bg-white rounded-2xl border border-slate-200 p-4 h-fit lg:sticky lg:top-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-bold">Live Cart</h2>
-          <span className="text-[11px] text-slate-400">v{cart?.version ?? 1}</span>
-        </div>
-
-        {!cart || cart.items.length === 0 ? (
-          <p className="text-xs text-slate-500 py-4 text-center">Your cart is empty.</p>
-        ) : (
-          <>
-            <p className="text-xs font-medium text-slate-700">{cart.restaurant_name}</p>
-            <ul className="text-xs space-y-2 border-y border-slate-100 py-2">
-              {cart.items.map((it) => (
-                <li key={it.dish_id} className="space-y-1">
-                  <div className="flex justify-between gap-2">
-                    <span className="truncate font-medium">{it.name}</span>
-                    <span className="font-semibold">₹{it.line_total}</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      aria-label={`Decrease quantity of ${it.name}`}
-                      disabled={updatingCart || streaming || it.quantity <= 1}
-                      onClick={() => void setItemQty(it.dish_id, it.quantity - 1)}
-                      className="w-6 h-6 rounded border border-slate-300 text-xs font-bold disabled:opacity-40"
-                    >
-                      −
-                    </button>
-                    <span className="w-5 text-center">{it.quantity}</span>
-                    <button
-                      type="button"
-                      aria-label={`Increase quantity of ${it.name}`}
-                      disabled={updatingCart || streaming || it.quantity >= 20}
-                      onClick={() => void setItemQty(it.dish_id, it.quantity + 1)}
-                      className="w-6 h-6 rounded border border-slate-300 text-xs font-bold disabled:opacity-40"
-                    >
-                      +
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Remove ${it.name}`}
-                      disabled={updatingCart || streaming}
-                      onClick={() => void setItemQty(it.dish_id, 0)}
-                      className="ml-auto text-[11px] text-red-600 hover:underline disabled:opacity-40"
-                    >
-                      Remove
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-            <div className="flex justify-between text-sm font-bold">
-              <span>Total</span>
-              <span>₹{cart.total}</span>
-            </div>
-            {cart.eta_minutes != null && (
-              <p className="text-xs text-slate-600">ETA: ~{cart.eta_minutes} min</p>
-            )}
-            {cart.budget_cap != null && (
-              <p className="text-xs text-slate-600">Session cap: ₹{cart.budget_cap}</p>
-            )}
-            {cart.warnings.map((w, i) => (
-              <p key={i} className="text-xs text-amber-800 bg-amber-50 p-2 rounded-lg">
-                {w}
-              </p>
-            ))}
-          </>
-        )}
-        {cartError && (
-          <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2">
-            {cartError}
-          </p>
-        )}
+      {/* Desktop Live Cart Panel */}
+      <aside className="hidden lg:block card-panel p-5 h-fit sticky top-4">
+        {cartPanelContent}
       </aside>
+
+      {/* Mobile Cart Drawer */}
+      {mobileCartOpen && (
+        <div className="lg:hidden fixed inset-0 z-40 flex flex-col justify-end" role="dialog" aria-modal="true" aria-label="Live cart">
+          <button
+            type="button"
+            aria-label="Close cart drawer"
+            onClick={onCloseMobileCart}
+            className="flex-1 bg-ink/40 backdrop-blur-[1px]"
+          />
+          <div className="bg-surface rounded-t-[28px] p-5 max-h-[75vh] overflow-y-auto shadow-soft space-y-3">
+            <div className="flex justify-center pb-1">
+              <span className="w-10 h-1 rounded-full bg-line" aria-hidden="true" />
+            </div>
+            {cartPanelContent}
+            <button
+              type="button"
+              onClick={onCloseMobileCart}
+              className="w-full py-2.5 rounded-full bg-charcoal text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+            >
+              <PlusIcon className="w-3.5 h-3.5 rotate-45" /> Done
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { OrderSummary } from "../types";
+import { getCuisineTile, OrdersIcon } from "./Icons";
 import { OrderTrackingCard } from "./OrderTrackingCard";
 
-export function OrdersScreen() {
+export function OrdersScreen({ compact = false }: { compact?: boolean }) {
   const [orders, setOrders] = useState<OrderSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -17,42 +18,95 @@ export function OrdersScreen() {
       .finally(() => setLoading(false));
   }, []);
 
-  if (loading) return <p className="p-6 text-sm text-slate-500">Loading orders...</p>;
-  if (error) return <p className="p-6 text-sm text-red-700">{error}</p>;
+  const badgeClass = (status: string) => {
+    if (status === "CANCELLED") return "bg-blocked-bg text-blocked";
+    if (status === "DELIVERED") return "bg-safe-bg text-safe";
+    return "bg-surface-soft text-ink border border-line";
+  };
+
+  if (loading) {
+    return (
+      <div className={compact ? "space-y-2.5" : "max-w-3xl mx-auto space-y-3"}>
+        {!compact && <div className="h-6 w-32 rounded-full bg-line animate-pulse" />}
+        {[0, 1, 2].map((i) => (
+          <div key={i} className="h-16 rounded-tile bg-surface-soft animate-pulse" />
+        ))}
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <p role="alert" className="text-xs text-blocked bg-blocked-bg rounded-tile p-3 font-medium">
+        {error}
+      </p>
+    );
+  }
+
   if (orders.length === 0) {
-    return <p className="p-6 text-sm text-slate-500">No orders yet. Start a chat to place your first order!</p>;
+    return (
+      <div className={`text-center ${compact ? "py-8 px-2" : "card-panel max-w-3xl mx-auto py-14 px-6"}`}>
+        <div className="w-11 h-11 rounded-2xl bg-surface-soft text-muted flex items-center justify-center mx-auto mb-3">
+          <OrdersIcon className="w-5 h-5" />
+        </div>
+        <p className="text-sm font-semibold text-ink">No orders yet</p>
+        <p className="text-xs text-muted mt-1">
+          Start a chat with Genie to place your first safe order.
+        </p>
+      </div>
+    );
   }
 
   return (
-    <div className="max-w-3xl mx-auto p-4 space-y-4">
-      <h2 className="text-lg font-semibold">Your orders</h2>
+    <div className={compact ? "space-y-3" : "max-w-3xl mx-auto space-y-4"}>
+      {!compact && (
+        <div className="flex items-center justify-between">
+          <h2 className="text-2xl font-bold tracking-tight text-ink">Your orders</h2>
+          <span className="stat-chip">{orders.length} total</span>
+        </div>
+      )}
       {selectedId && (
         <OrderTrackingCard
           orderId={selectedId}
           onStatusChange={(st) =>
-            setOrders((prev) => prev.map((o) => (o.order_id === selectedId ? { ...o, status: st } : o)))
+            setOrders((prev) =>
+              prev.map((o) => (o.order_id === selectedId ? { ...o, status: st } : o)),
+            )
           }
         />
       )}
-      <div className="space-y-2">
-        {orders.map((o) => (
-          <button
-            key={o.order_id}
-            type="button"
-            onClick={() => setSelectedId(o.order_id)}
-            className="w-full text-left bg-white rounded-xl border border-slate-200 hover:border-orange-300 p-3.5 flex items-center justify-between transition"
-          >
-            <div>
-              <p className="text-sm font-semibold">{o.restaurant_name}</p>
-              <p className="text-xs text-slate-500">
-                #{o.order_id.slice(0, 8)} · ₹{o.total}
-              </p>
-            </div>
-            <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700">
-              {o.status}
-            </span>
-          </button>
-        ))}
+      <div className={compact ? "space-y-2" : "card-panel p-3 space-y-2"}>
+        {orders.map((o) => {
+          const tile = getCuisineTile(o.restaurant_name, o.restaurant_name);
+          const active = selectedId === o.order_id;
+          return (
+            <button
+              key={o.order_id}
+              type="button"
+              onClick={() => setSelectedId(active ? null : o.order_id)}
+              className={`w-full text-left rounded-tile border p-3 flex items-center gap-3 transition ${
+                active
+                  ? "bg-surface-soft border-ink/30"
+                  : "bg-surface border-line hover:bg-surface-soft"
+              }`}
+            >
+              <div className={`w-10 h-10 rounded-xl shrink-0 flex items-center justify-center ${tile.bg} ${tile.fg}`}>
+                {tile.icon}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-ink truncate">{o.restaurant_name}</p>
+                <p className="text-[11px] text-muted">
+                  #{o.order_id.slice(0, 8)} · ₹{o.total}
+                </p>
+              </div>
+              <span
+                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${badgeClass(o.status)}`}
+              >
+                {o.status.replaceAll("_", " ")}
+              </span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );

@@ -183,44 +183,104 @@ export function OrderTrackingCard({
 
   if (!order && !error) {
     return (
-      <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-500">
-        {notice ?? "Loading live tracking..."}
+      <div className="rounded-card border border-line bg-surface p-4 flex items-center gap-3 text-xs text-muted shadow-soft">
+        <span className="w-8 h-8 rounded-full border-2 border-line border-t-action animate-spin shrink-0" aria-hidden="true" />
+        <span>{notice ?? "Loading live tracking..."}</span>
       </div>
     );
   }
 
+  const curIdx = order ? STAGES.indexOf(order.status as (typeof STAGES)[number]) : 0;
+  const pct =
+    order?.status === "DELIVERED"
+      ? 100
+      : order?.status === "CANCELLED"
+        ? 0
+        : Math.max(15, ((curIdx + 1) / STAGES.length) * 100);
+  const r = 24;
+  const circ = 2 * Math.PI * r;
+  const dashOffset = circ - (pct / 100) * circ;
+  const ringColor =
+    order?.status === "DELIVERED"
+      ? "#166534"
+      : order?.status === "CANCELLED"
+        ? "#991B1B"
+        : "#D9521B";
+
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3">
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <p className="text-xs text-slate-500">Order #{orderId.slice(0, 8)}</p>
-          <p className="text-sm font-semibold">{order?.restaurant_name ?? "Order"}</p>
+    <div className="rounded-card border border-line bg-surface p-4 shadow-soft space-y-3.5">
+      <div className="flex items-center gap-3.5">
+        {/* SVG progress ring around ETA */}
+        <div className="relative w-14 h-14 shrink-0 flex items-center justify-center">
+          <svg viewBox="0 0 60 60" className="w-14 h-14 -rotate-90" aria-hidden="true">
+            <circle cx="30" cy="30" r={r} fill="none" stroke="#E6E2DC" strokeWidth="5" />
+            <circle
+              cx="30"
+              cy="30"
+              r={r}
+              fill="none"
+              stroke={ringColor}
+              strokeWidth="5"
+              strokeLinecap="round"
+              strokeDasharray={circ}
+              strokeDashoffset={dashOffset}
+              className="transition-all duration-500"
+            />
+          </svg>
+          <span className="absolute text-center leading-tight">
+            {order?.status === "DELIVERED" ? (
+              <span className="text-[11px] font-bold text-safe">Done</span>
+            ) : order?.status === "CANCELLED" ? (
+              <span className="text-[10px] font-bold text-blocked">Void</span>
+            ) : (
+              <>
+                <span className="block text-xs font-extrabold text-ink">
+                  {order?.remaining_minutes ?? order?.eta_minutes ?? "—"}
+                </span>
+                <span className="block text-[9px] text-muted">min</span>
+              </>
+            )}
+          </span>
         </div>
+
+        <div className="min-w-0 flex-1">
+          <p className="text-[11px] text-muted">Order #{orderId.slice(0, 8)}</p>
+          <p className="text-sm font-bold text-ink truncate">{order?.restaurant_name ?? "Order"}</p>
+          <p className="text-[11px] text-muted">
+            Total <strong className="text-ink">₹{order?.total ?? 0}</strong>
+            {order?.eta_minutes != null ? ` · ETA ${order.eta_minutes} min` : ""}
+          </p>
+        </div>
+
         <span
-          className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${
+          className={`text-[10px] font-semibold px-2.5 py-1 rounded-full shrink-0 ${
             order?.status === "CANCELLED"
-              ? "bg-red-100 text-red-700"
+              ? "bg-blocked-bg text-blocked"
               : order?.status === "DELIVERED"
-                ? "bg-emerald-100 text-emerald-700"
-                : "bg-orange-100 text-orange-800"
+                ? "bg-safe-bg text-safe"
+                : "bg-surface-soft text-ink border border-line"
           }`}
         >
-          {order?.status ?? "UNKNOWN"}
+          {(order?.status ?? "UNKNOWN").replaceAll("_", " ")}
         </span>
       </div>
 
       {order && order.status !== "CANCELLED" && (
-        <ol className="grid grid-cols-5 gap-1" aria-label="Order progress">
-          {STAGES.map((st) => {
-            const idx = STAGES.indexOf(st);
-            const curIdx = STAGES.indexOf(order.status as (typeof STAGES)[number]);
+        <ol className="grid grid-cols-5 gap-1.5" aria-label="Order progress">
+          {STAGES.map((st, idx) => {
             const reached = curIdx >= idx;
             return (
               <li key={st} className="text-center">
                 <div
-                  className={`h-1.5 rounded-full ${reached ? "bg-orange-500" : "bg-slate-200"}`}
+                  className={`h-1.5 rounded-full transition-colors ${
+                    reached ? (order.status === "DELIVERED" ? "bg-safe" : "bg-action") : "bg-line"
+                  }`}
                 />
-                <span className="block text-[9px] mt-1 text-slate-600 truncate">
+                <span
+                  className={`block text-[9px] mt-1 truncate ${
+                    reached ? "text-ink font-semibold" : "text-muted"
+                  }`}
+                >
                   {st.replaceAll("_", " ")}
                 </span>
               </li>
@@ -229,29 +289,31 @@ export function OrderTrackingCard({
         </ol>
       )}
 
-      <div className="flex items-center justify-between text-xs text-slate-600">
-        <span>
-          Total: <strong>₹{order?.total ?? 0}</strong>
-          {order?.eta_minutes != null ? ` · ETA ${order.eta_minutes} min` : ""}
-          {order?.remaining_minutes != null &&
-          order.status !== "DELIVERED" &&
-          order.status !== "CANCELLED"
-            ? ` · ~${order.remaining_minutes} min remaining`
-            : ""}
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="text-muted text-[11px]">
+          {notice ??
+            (order?.status === "DELIVERED"
+              ? "Order delivered. Enjoy your meal!"
+              : order?.status === "CANCELLED"
+                ? "Order cancelled."
+                : "Live updates connected")}
         </span>
         {canCancel && (
           <button
             type="button"
             disabled={cancelling}
             onClick={handleCancel}
-            className="text-xs font-medium text-red-700 border border-red-200 hover:bg-red-50 px-2.5 py-1 rounded-md disabled:opacity-50"
+            className="text-xs font-semibold text-blocked border border-blocked/30 hover:bg-blocked-bg px-3 py-1 rounded-full disabled:opacity-50 transition"
           >
             {cancelling ? "Cancelling..." : "Cancel order"}
           </button>
         )}
       </div>
-      {notice && <p className="text-xs text-amber-700">{notice}</p>}
-      {error && <p className="text-xs text-red-600">{error}</p>}
+      {error && (
+        <p role="alert" className="text-xs text-blocked bg-blocked-bg rounded-xl px-3 py-1.5 font-medium">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

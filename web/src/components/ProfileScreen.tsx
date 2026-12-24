@@ -1,13 +1,16 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api";
 import { ALLERGENS, CITIES, DIETS, type Profile } from "../types";
+import { LogoutIcon, ShieldIcon } from "./Icons";
 
 export function ProfileScreen({
   profile,
   onUpdate,
+  onLogout,
 }: {
   profile: Profile;
   onUpdate: (p: Profile) => void;
+  onLogout?: () => void;
 }) {
   const [city, setCity] = useState(profile.city);
   const [address, setAddress] = useState(profile.address_text);
@@ -74,24 +77,43 @@ export function ProfileScreen({
   };
 
   return (
-    <div className="max-w-2xl mx-auto p-4 space-y-6">
-      <section className="bg-white rounded-xl border border-slate-200 p-5">
-        <h2 className="text-lg font-semibold">Profile & dietary guardrails</h2>
-        <p className="text-xs text-slate-600 mt-1">
-          Diet and allergens are enforced deterministically on every search, cart add, preview, and order.
-        </p>
+    <div className="max-w-2xl mx-auto space-y-5">
+      <section className="card-panel p-6">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-safe-bg text-safe px-2.5 py-0.5 text-[11px] font-semibold mb-2">
+              <ShieldIcon className="w-3 h-3" />
+              Permanent safety rules
+            </div>
+            <h2 className="text-xl font-bold tracking-tight text-ink">Profile & dietary guardrails</h2>
+            <p className="text-xs text-muted mt-1">
+              Diet and allergens are enforced deterministically on every search, cart add, preview, and order.
+            </p>
+          </div>
+          {onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              className="lg:hidden icon-btn text-muted hover:text-blocked"
+              aria-label="Log out"
+              title="Log out"
+            >
+              <LogoutIcon />
+            </button>
+          )}
+        </div>
 
-        <form onSubmit={onSave} className="mt-4 space-y-4">
+        <form onSubmit={onSave} className="mt-5 space-y-4">
           <div className="grid sm:grid-cols-2 gap-3">
             <div>
-              <label htmlFor="prof-city" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="prof-city" className="block text-xs font-semibold text-ink mb-1">
                 City
               </label>
               <select
                 id="prof-city"
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-line bg-surface-soft px-3 py-2.5 text-sm text-ink"
               >
                 {CITIES.map((c) => (
                   <option key={c} value={c}>
@@ -101,14 +123,14 @@ export function ProfileScreen({
               </select>
             </div>
             <div>
-              <label htmlFor="prof-diet" className="block text-xs font-medium text-slate-700 mb-1">
+              <label htmlFor="prof-diet" className="block text-xs font-semibold text-ink mb-1">
                 Diet
               </label>
               <select
                 id="prof-diet"
                 value={diet}
                 onChange={(e) => setDiet(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm capitalize"
+                className="w-full rounded-xl border border-line bg-surface-soft px-3 py-2.5 text-sm text-ink capitalize"
               >
                 {DIETS.map((d) => (
                   <option key={d} value={d}>
@@ -120,7 +142,7 @@ export function ProfileScreen({
           </div>
 
           <div>
-            <label htmlFor="prof-addr" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="prof-addr" className="block text-xs font-semibold text-ink mb-1">
               Delivery address (never sent to any LLM)
             </label>
             <input
@@ -128,17 +150,17 @@ export function ProfileScreen({
               type="text"
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              className="w-full rounded-xl border border-line bg-surface-soft px-3.5 py-2.5 text-sm text-ink"
             />
             {/^default address|^eval address/i.test(address.trim()) && (
-              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 mt-1.5">
+              <p className="text-xs text-allergen bg-allergen-bg border border-allergen/20 rounded-xl px-3 py-2 mt-2 font-medium">
                 You are still using the default placeholder address. Please update it before ordering.
               </p>
             )}
           </div>
 
           <div>
-            <span className="block text-xs font-medium text-slate-700 mb-1.5">Allergens</span>
+            <span className="block text-xs font-semibold text-ink mb-1.5">Allergens</span>
             <div className="flex flex-wrap gap-2">
               {ALLERGENS.map((a) => (
                 <button
@@ -146,10 +168,10 @@ export function ProfileScreen({
                   type="button"
                   aria-pressed={allergens.includes(a)}
                   onClick={() => toggleAllergen(a)}
-                  className={`px-3 py-1 rounded-full text-xs border transition ${
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition ${
                     allergens.includes(a)
-                      ? "bg-orange-600 text-white border-orange-600"
-                      : "bg-white text-slate-700 border-slate-300"
+                      ? "bg-allergen-bg text-allergen border-allergen/40"
+                      : "bg-surface text-muted border-line hover:text-ink"
                   }`}
                 >
                   {a.replace("_", " ")}
@@ -159,7 +181,7 @@ export function ProfileScreen({
           </div>
 
           <div>
-            <label htmlFor="prof-budget" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="prof-budget" className="block text-xs font-semibold text-ink mb-1">
               Default budget (₹, soft warning only)
             </label>
             <input
@@ -168,13 +190,15 @@ export function ProfileScreen({
               min={50}
               value={budget}
               onChange={(e) => setBudget(e.target.value)}
-              className="w-full sm:w-48 rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              className="w-full sm:w-48 rounded-xl border border-line bg-surface-soft px-3.5 py-2.5 text-sm text-ink"
             />
           </div>
 
-          {status && <p className="text-xs text-emerald-700">{status}</p>}
+          {status && (
+            <p className="text-xs text-safe bg-safe-bg rounded-xl px-3 py-2 font-medium">{status}</p>
+          )}
           {error && (
-            <p role="alert" className="text-xs text-red-700">
+            <p role="alert" className="text-xs text-blocked bg-blocked-bg rounded-xl px-3 py-2 font-medium">
               {error}
             </p>
           )}
@@ -182,40 +206,38 @@ export function ProfileScreen({
           <button
             type="submit"
             disabled={busy}
-            className="bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white text-sm font-medium px-4 py-2 rounded-lg"
+            className="bg-action hover:bg-action-hover disabled:opacity-50 text-white text-sm font-semibold px-6 py-2.5 rounded-full transition"
           >
             {busy ? "Saving..." : "Save profile"}
           </button>
         </form>
       </section>
 
-      <section className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-lg font-semibold">MCP bearer token</h2>
-            <p className="text-xs text-slate-600">
-              For external assistants (Claude Desktop, Cursor, MCP Inspector). Active tokens:{" "}
-              <strong>{activeTokens}</strong>
-            </p>
-          </div>
+      <section className="card-panel p-6 space-y-4">
+        <div>
+          <h2 className="text-lg font-bold text-ink">MCP bearer token</h2>
+          <p className="text-xs text-muted mt-0.5">
+            For external assistants (Claude Desktop, Cursor, MCP Inspector). Active tokens:{" "}
+            <strong className="text-ink">{activeTokens}</strong>
+          </p>
         </div>
 
         {newToken && (
-          <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-1">
-            <p className="text-xs font-medium text-amber-900">
+          <div className="bg-allergen-bg border border-allergen/25 rounded-tile p-3.5 space-y-1.5">
+            <p className="text-xs font-semibold text-allergen">
               Copy this token now — it is shown only once:
             </p>
-            <code className="block text-xs break-all bg-white p-2 rounded border border-amber-200 select-all">
+            <code className="block text-xs break-all bg-surface p-2.5 rounded-xl border border-line select-all text-ink">
               {newToken}
             </code>
           </div>
         )}
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2.5">
           <button
             type="button"
             onClick={generateToken}
-            className="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-2 rounded-lg"
+            className="bg-charcoal hover:bg-charcoal-soft text-white text-xs font-semibold px-4 py-2.5 rounded-full transition"
           >
             Generate MCP token
           </button>
@@ -223,7 +245,7 @@ export function ProfileScreen({
             type="button"
             onClick={revokeTokens}
             disabled={activeTokens === 0 && !newToken}
-            className="border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-40 text-xs font-medium px-3.5 py-2 rounded-lg"
+            className="border border-blocked/30 text-blocked hover:bg-blocked-bg disabled:opacity-40 text-xs font-semibold px-4 py-2.5 rounded-full transition"
           >
             Revoke all tokens
           </button>

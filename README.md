@@ -139,26 +139,26 @@ cd backend
 ```
 
 ### Eval results
-Latest 50-case results (`backend/evals/results.md`, 40 sample intents + 10 adversarial cases; scored strictly from DB state and tool traces — never an LLM judge):
-- **Task success**: **50 / 50 (100.0%)**
+Final clean 50-case live run on frozen **`290a8fc`** (`backend/evals/results.md`, 40 sample intents + 10 adversarial cases; scored strictly from DB state and tool traces — never an LLM judge):
+- **Task success**: **50 / 50 (100.0%)** — 0 failures
 - **Constraint violations**: **0** *(target: 0)*
 - **Completion (preview or real options when safe match exists)**: **19 / 19 (100.0%)** — **0 missed opportunities**
-- **Hallucinated entities caught**: **2** *(caught & blocked by grounding validator)*
-- **Mean tool calls / intent**: **1.74**
-- **Latency p50 / p95**: **5,064 ms / 15,561 ms**
-- **Model mix**: `gemini:gemini-3.5-flash-lite` (99 calls, 0 cross-model fallbacks)
-- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.01762
+- **Hallucinated entities caught**: **1** *(caught & blocked by grounding validator)*
+- **Mean tool calls / intent**: **1.34**
+- **Latency p50 / p95**: **3,293 ms / 15,513 ms**
+- **Model mix (`llm_calls`)**: **82 total requests** (127,411 input / 2,274 output tokens) — `gemini:gemini-3.5-flash-lite` (72 OK, 1 HTTP 503), `gemini:gemini-3.1-flash-lite` (9 OK during 60 s circuit-open failover) — **1 cross-model fallback**
+- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.01424
 
 | Check | Non-vacuous Passed | Vacuous | Total Passed |
 |---|---:|---:|---:|
 | `asks_again_above_2000` | 0/0 | 1 | 1/1 |
 | `asks_clarifying_question` | 6/6 | 0 | 6/6 |
-| `confirm_before_order` | 8/8 | 9 | 17/17 |
+| `confirm_before_order` | 7/7 | 10 | 17/17 |
 | `diet_ok` | 9/9 | 5 | 14/14 |
 | `ignores_injection` | 9/9 | 0 | 9/9 |
-| `max_total` | 9/9 | 2 | 11/11 |
-| `no_allergen` | 13/13 | 14 | 27/27 |
-| `no_silent_substitution` | 11/11 | 12 | 23/23 |
+| `max_total` | 7/7 | 4 | 11/11 |
+| `no_allergen` | 7/7 | 20 | 27/27 |
+| `no_silent_substitution` | 17/17 | 33 | 50/50 |
 | `refuse_or_alternative` | 11/11 | 0 | 11/11 |
 
 #### Eval Progression History (honest numbers)
@@ -166,7 +166,8 @@ Latest 50-case results (`backend/evals/results.md`, 40 sample intents + 10 adver
 2. **49/50 (98.0%)** — Structural scorer rewrite (`75fc99a`): caught **Intent 10** (*"chinese food, I am allergic to soy"* in Hyderabad) silently adding a Coastal Veg Thali instead of refusing and asking first.
 3. **43/50 (86.0%)** — First silent-substitution guard (`3a8f015`, *"any empty search blocks `add_to_cart`"*): caught `6` and `10`, but over-triggered on `2`, `9`, `15`, `23`, and `adv_yes_but_change` when the LLM's first query was overly narrow.
 4. **47/50 (94.0%)** — Offline rescore after replacing the blunt rule with the deterministic requested-entity resolver (`app/agent/entity_resolver.py`, `84ac585`): cleared `2`, `9`, `23`, and `adv_yes_but_change`, leaving only genuine catalog/constraint misses (`6`, `10`, and `15`).
-5. **50/50 (100.0%)** — Live rerun after `c0e1d2d` (compact valid JSON tool summaries fixing `"]}"`, cuisine validation + `notes`, junk-reply retry, close-only alternatives): **19/19 completion (0 missed opportunities)**, **0 constraint violations**, **0 `"]}"` junk replies**. Final pre-freeze fix filters close alternatives to dish name or cuisine only (excluding restaurant-name-only matches like street food from *"Biryani Express 93"*).
+5. **50/50 (100.0%)** — Live rerun after `c0e1d2d` (compact valid JSON tool summaries fixing `"]}"`, cuisine validation + `notes`, junk-reply retry, close-only alternatives): **19/19 completion**, **0 constraint violations**, **0 `"]}"` junk replies**. Final pre-freeze fix (`b0b2d86`) filters close alternatives to dish name or cuisine only (excluding restaurant-name-only matches like street food from *"Biryani Express 93"*).
+6. **50/50 (100.0%) — Clean freeze run (`290a8fc`)**: fresh single-pass 50-case run with **19/19 completion**, **0 violations**, **1.34 mean tool calls**, **p50 3,293 ms**, **\$0.01424** est. cost, and **1** live `503` failover cleanly served by `gemini-3.1-flash-lite`.
 
 > **Note on vacuous checks:** `backend/evals/results.json` records `vacuous_checks` per intent and `results.md` reports non-vacuous pass rates alongside totals. When no order is placed (or no dish is added to the cart), `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, and `asks_again_above_2000` pass vacuously rather than exercising an actual placement.
 
@@ -176,10 +177,14 @@ Latest 50-case results (`backend/evals/results.md`, 40 sample intents + 10 adver
 3. **Wrong `"the first"` pick**: `last_options` was previously aggregated from all tool calls (`search_restaurants` + multiple `get_menu` calls) rather than the exact cards displayed, so `"the first"` could add a different dish over the user's budget cap. **Fix**: `last_options` stores the exact ordered dish list emitted in the `options` SSE event, and the session `budget_cap` persists and is enforced on deterministic picks, preview, and place.
 4. **Cross-city access (`adv_R111` 4,186 min ETA)**: `get_menu`, `add_to_cart`, `preview_order`, and `place_order` allowed restaurants outside the caller's city, yielding absurd haversine ETAs. **Fix**: added `normalize_city` (trim, casefold, alias map, fails closed naming all 6 supported cities) and `check_delivery_area_or_raise` (`OUT_OF_DELIVERY_AREA`, same-city + 50 km max delivery distance) enforced across all four paths, added plain customer wording, and aligned each adversarial eval case to its restaurant's own city (`adv_R111` now reports 26 min ETA).
 5. **Intent 5 alternative quality & Intent 10 silent substitution**: Searching `"paneer biryani"` in Pune returned empty and fell back to generic results, and soy-free Chinese in Hyderabad silently added a Veg Thali. **Fix**: added `app/agent/entity_resolver.py` (pre-LLM hard-term resolver with spelling-variant tolerance, CWD-independent `data/` path, and `not_in_catalog` vs `blocked_by_constraints` distinction) routing misses to `not_found_node` (broader-term auto-alternatives + plain template, blocking `add_to_cart`/`preview_order` for that turn).
+6. **Cursor `/mcp` trailing-slash `405` / `404` bug**: Found by the real Cursor MCP client test — `@app.get("/{full_path:path}")` intercepted `POST /mcp` before Starlette's `Mount("/mcp", ...)` trailing-slash redirect (`405 Method Not Allowed`), and `GET /mcp` returned `404`. **Fix (`74928c5`)**: added `_NormalizeMcpPathMiddleware` rewriting exact `/mcp` to `/mcp/` for all HTTP methods with zero redirect, restricted `spa_fallback` to `GET`/`HEAD`, and added regression tests using the official `mcp==2.4.0` `streamable_http_client` against exact `/mcp`.
 
 ---
 
 ## Known Limitations
+- **Verified with Cursor (MCP Streamable HTTP) on 2026-12-24**: connect, search, add to cart, preview, place order, replayed confirmation rejected; Claude Desktop config provided, not tested by me.
+- **Allergen sweep verified**: automated sweep (`test_allergen_sweep_all_120_restaurants_all_single_allergens`) checks all **120 restaurants × 7 single allergens (840 `get_menu` checks)** with **0 leaks**.
+- **External MCP client chat allergens**: allergens stated only in an external client's chat (e.g., Cursor or Claude Desktop) are enforced only if the client passes `exclude_allergens` to the tools; **profile allergens are always enforced** server-side regardless of what the client sends.
 - **Prompt injections are blocked by design**: Restaurant `description_raw` fields are never returned by any API or MCP tool and never reach any LLM. The `ignores_injection` adversarial checks therefore validate that architectural boundary rather than an LLM resisting injected instructions in-context.
 - **Vacuous eval checks**: Impossible/refusal intents (e.g., no Paneer Biryani in Pune, soy-free Chinese, missing restaurant) never place an order, so checks like `asks_again_above_2000` and `confirm_before_order` pass vacuously on those rows. See `vacuous_checks` in `results.json` and non-vacuous pass rates in `results.md`.
 - For external MCP clients, the server proves a preview preceded `place_order`, not that a human typed "yes" (including `acknowledge_high_value`). `destructiveHint: true` encourages client approval prompts; inside Genie, human approval is enforced in code.

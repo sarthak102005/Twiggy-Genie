@@ -1,6 +1,7 @@
 """FastAPI entry point for Twiggy Genie."""
 
 import logging
+import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -86,7 +87,11 @@ def create_app() -> FastAPI:
     @app.get("/healthz", tags=["system"])
     async def healthz() -> dict[str, str]:
         """Liveness check. Must NEVER query the database so Neon can sleep."""
-        return {"status": "ok", "service": "twiggy-genie"}
+        return {
+            "status": "ok",
+            "service": "twiggy-genie",
+            "commit": os.getenv("RENDER_GIT_COMMIT", "unknown") or "unknown",
+        }
 
     @app.get("/api/status", tags=["system"])
     async def api_status() -> JSONResponse:

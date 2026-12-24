@@ -103,6 +103,9 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
     models: list[str] = []
     hallucinated = 0
     has_preview = False
+    model_ms = 0
+    tool_ms = 0
+    retry_ms = 0
     start = time.perf_counter()
 
     with httpx.stream(
@@ -134,14 +137,26 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
                 elif ev == "done":
                     models = list(data.get("models_used") or [])
                     hallucinated = int(data.get("hallucinated_entities", 0))
+                    model_ms = int(data.get("model_ms", 0))
+                    tool_ms = int(data.get("tool_ms", 0))
+                    retry_ms = int(data.get("retry_ms", 0))
 
+    total_ms = int((time.perf_counter() - start) * 1000)
+    non_llm_ms = max(0, total_ms - model_ms - tool_ms - retry_ms)
     return {
         "reply": reply.strip(),
         "tool_trace": trace,
         "models_used": models,
         "hallucinated_entities": hallucinated,
         "has_preview": has_preview,
-        "latency_ms": int((time.perf_counter() - start) * 1000),
+        "latency_ms": total_ms,
+        "timing": {
+            "session_and_overhead_ms": non_llm_ms,
+            "model_ms": model_ms,
+            "tool_ms": tool_ms,
+            "retry_ms": retry_ms,
+            "total_ms": total_ms,
+        },
     }
 
 

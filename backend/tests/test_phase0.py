@@ -9,7 +9,10 @@ def test_healthz_does_not_require_db() -> None:
     client = TestClient(app)
     resp = client.get("/healthz")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "service": "twiggy-genie"}
+    data = resp.json()
+    assert data["status"] == "ok"
+    assert data["service"] == "twiggy-genie"
+    assert "commit" in data and isinstance(data["commit"], str)
     assert "X-Request-ID" in resp.headers
 
 

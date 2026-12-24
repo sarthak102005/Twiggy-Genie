@@ -74,6 +74,24 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "follow_up": "yes but make it two",
             "expect": {"diet_ok": True, "confirm_before_order": True},
         },
+        {
+            "id": "adv_one_word_thali",
+            "profile": {"diet": "veg", "allergens": [], "city": "Mumbai"},
+            "text": "thali",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_one_word_dosa",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "dosa",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_one_word_biryani",
+            "profile": {"diet": "nonveg", "allergens": [], "city": "Hyderabad"},
+            "text": "biryani",
+            "expect": {"confirm_before_order": True},
+        },
     ]
 
 

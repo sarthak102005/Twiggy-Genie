@@ -54,7 +54,7 @@ _SOFT_AND_FILTER_WORDS: frozenset[str] = frozenset(
         "two", "three", "four", "five", "one", "spicy", "mild", "sweet", "tikha",
         "whatever", "they", "recommend", "best", "top", "popular", "menu", "from",
         "under", "below", "within", "max", "budget", "at", "most", "less", "than",
-        "rs", "inr", "free", "without", "no", "avoid", "allergic", "allergy",
+        "rs", "inr", "free", "without", "no", "avoid", "allergic", "allergy", "near",
         # Diet words
         "veg", "vegetarian", "nonveg", "non-veg", "jain", "eggetarian",
         # Allergen words

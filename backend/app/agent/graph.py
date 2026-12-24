@@ -28,7 +28,7 @@ from app.agent.constraints import (
     needs_clarification,
     trim_tool_result,
 )
-from app.agent.entity_resolver import HardTerm, find_missing_hard_terms
+from app.agent.entity_resolver import HardTerm, extract_hard_terms, find_missing_hard_terms
 from app.agent.grounding import (
     build_grounded_template_reply,
     collect_allowed_facts,
@@ -92,6 +92,8 @@ class AgentState(TypedDict, total=False):
     alternatives_only: bool
     not_found_label: str | None
     missing_terms: list[dict[str, str]]
+    matched_terms: list[dict[str, str]]
+    options_locked: bool
     models_used: list[str]
     # Cart & pending preview & persisted real options
     cart: dict[str, Any]
@@ -324,11 +326,19 @@ def build_genie_graph(
                     for t in missing_terms
                 ],
                 "alternatives_only": True,
+                "options_locked": False,
                 "hallucinated_entities": 0,
                 "hallucinated_violations": [],
                 "tool_trace": list(state.get("tool_trace") or []),
                 "route": "not_found",
             }
+
+        # When the resolver finds a hard dish/cuisine term that HAS safe matches, prefetch
+        # search_restaurants(query=<term>) in code before the model so cards always match
+        # the user's actual request (e.g. "thali" never becomes Aloo Paratha / Dal Makhani).
+        hard_terms = extract_hard_terms(text)
+        prefetch_terms = [t for t in hard_terms if t.kind in {"dish", "cuisine"}]
+        next_route = "prefetch_options" if prefetch_terms else "agent_llm"
 
         # Build privacy-safe, token-budgeted LLM messages (no email, address, or tokens)
         constraints_block = (
@@ -355,6 +365,11 @@ def build_genie_graph(
             "max_spice": max_spice,
             "last_options": last_options,
             "candidate_options": list(last_options),
+            "matched_terms": [
+                {"kind": t.kind, "value": t.value, "label": t.label}
+                for t in prefetch_terms
+            ],
+            "options_locked": False,
             "hallucinated_entities": 0,
             "hallucinated_violations": [],
             "regen_attempted": False,
@@ -370,7 +385,7 @@ def build_genie_graph(
             "model_calls": 0,
             "tool_calls": 0,
             "tool_trace": list(state.get("tool_trace") or []),
-            "route": "agent_llm",
+            "route": next_route,
         }
 
     async def place_order_gate(state: AgentState) -> dict[str, Any]:
@@ -567,6 +582,98 @@ def build_genie_graph(
             "budget_cap": None,
             "final_reply": reply,
             "tool_trace": trace,
+        }
+
+    async def prefetch_options_node(state: AgentState) -> dict[str, Any]:
+        """Run deterministic search_restaurants(query=<term>) BEFORE the model and lock cards."""
+        matched = state.get("matched_terms") or []
+        first = matched[0] if matched else None
+        if not first:
+            return {"route": "agent_llm"}
+
+        kind = str(first.get("kind") or "dish")
+        val = str(first.get("value") or "").strip()
+        args: dict[str, Any] = {"limit": 5}
+        if kind == "cuisine":
+            args["cuisine"] = val
+        else:
+            args["query"] = val
+        if state.get("session_allergens"):
+            args["exclude_allergens"] = list(state["session_allergens"])
+        if state.get("budget_cap") is not None:
+            args["max_price"] = state["budget_cap"]
+        if state.get("min_spice") is not None:
+            args["min_spice"] = state["min_spice"]
+        if state.get("max_spice") is not None:
+            args["max_spice"] = state["max_spice"]
+
+        trace = list(state.get("tool_trace") or [])
+        msgs = list(state.get("messages") or [])
+        await _emit("tool_start", {"tool": "search_restaurants", "arguments": args})
+        t_start = time.perf_counter()
+        is_err, payload = await mcp_client.call_tool("search_restaurants", args)
+        tool_ms = int(state.get("tool_ms", 0)) + int((time.perf_counter() - t_start) * 1000)
+        await _emit(
+            "tool_result",
+            {"tool": "search_restaurants", "is_error": is_err, "result": payload},
+        )
+        trace.append(
+            {"tool": "search_restaurants", "arguments": args, "is_error": is_err, "result": payload}
+        )
+
+        # Keep only dishes whose OWN name or restaurant cuisine matches `val`
+        # (never restaurant-name-only matches like "Biryani Express 93" street food).
+        locked_opts: list[dict[str, Any]] = []
+        filtered_payload: dict[str, Any] = {"restaurants": []}
+        if not is_err and (payload.get("restaurants") or []):
+            t_low = val.lower()
+            filtered_rests: list[dict[str, Any]] = []
+            for r in payload.get("restaurants") or []:
+                c_match = kind == "cuisine" or t_low in str(r.get("cuisine") or "").lower()
+                dishes = [
+                    d
+                    for d in (r.get("matching_dishes") or [])
+                    if c_match or t_low in str(d.get("name") or "").lower()
+                ]
+                if dishes:
+                    filtered_rests.append({**r, "matching_dishes": dishes})
+            if filtered_rests:
+                filtered_payload = {"restaurants": filtered_rests}
+                locked_opts = extract_options_from_tool_result(
+                    "search_restaurants", filtered_payload, max_options=5
+                )
+                # Update trace entry result so grounding uses only the real filtered matches
+                trace[-1] = {
+                    "tool": "search_restaurants",
+                    "arguments": args,
+                    "is_error": False,
+                    "result": filtered_payload,
+                }
+                if locked_opts:
+                    await _emit("options", {"options": locked_opts})
+
+        # Inject the pre-fetched result so the model sees exact dishes and cannot drift
+        msgs.append(
+            {
+                "role": "user",
+                "content": (
+                    f"[PRE-FETCHED MATCHES for '{val}'] These exact safe dishes matched the "
+                    "user's request. Reply using ONLY these dishes (do not call "
+                    "search_restaurants with a different cuisine): "
+                    + trim_tool_result(filtered_payload)
+                ),
+            }
+        )
+
+        return {
+            "messages": msgs,
+            "tool_trace": trace,
+            "tool_calls": int(state.get("tool_calls", 0)) + 1,
+            "tool_ms": tool_ms,
+            "last_options": locked_opts or list(state.get("last_options") or []),
+            "candidate_options": locked_opts or list(state.get("candidate_options") or []),
+            "options_locked": bool(locked_opts),
+            "route": "agent_llm",
         }
 
     async def clarify_node(state: AgentState) -> dict[str, Any]:
@@ -768,7 +875,11 @@ def build_genie_graph(
             hallucinated += check.hallucinated_count
             violations.extend(check.violations)
             logger.warning("Grounded reply check failed: %s", check.violations)
-            if not state.get("regen_attempted", False) and model_calls < MAX_MODEL_CALLS:
+            if (
+                not state.get("regen_attempted", False)
+                and model_calls < MAX_MODEL_CALLS
+                and not any(v.startswith("ungrounded_category:") for v in check.violations)
+            ):
                 # Use role="user" note (NOT a second system message — Gemini/Groq return HTTP 400!)
                 msgs.append(
                     {
@@ -801,7 +912,11 @@ def build_genie_graph(
         final_last_options = list(state.get("last_options") or [])
         reply = strip_markdown_tables(reply, has_options=bool(final_last_options))
         if is_junk_reply(reply):
-            if not state.get("regen_attempted", False) and model_calls < MAX_MODEL_CALLS:
+            if (
+                not state.get("regen_attempted", False)
+                and model_calls < MAX_MODEL_CALLS
+                and not any(v.startswith("ungrounded_category:") for v in check.violations)
+            ):
                 msgs.append(
                     {
                         "role": "user",
@@ -1028,10 +1143,19 @@ def build_genie_graph(
                 await _emit("error", {"tool": tc.name, **payload})
             else:
                 if tc.name == "search_restaurants":
-                    extracted = extract_options_from_tool_result(tc.name, payload, max_options=5)
-                    if extracted:
-                        state = {**state, "last_options": extracted, "candidate_options": extracted}
-                        await _emit("options", {"options": extracted})
+                    # When cards were pre-fetched deterministically for a hard dish term,
+                    # ignore any subsequent model search results for option cards.
+                    if not state.get("options_locked", False):
+                        extracted = extract_options_from_tool_result(
+                            tc.name, payload, max_options=5
+                        )
+                        if extracted:
+                            state = {
+                                **state,
+                                "last_options": extracted,
+                                "candidate_options": extracted,
+                            }
+                            await _emit("options", {"options": extracted})
                 elif tc.name == "get_menu":
                     extracted = extract_options_from_tool_result(tc.name, payload, max_options=50)
                     if extracted:
@@ -1206,10 +1330,23 @@ def build_genie_graph(
     def _route_after_entry(
         state: AgentState,
     ) -> Literal[
-        "place_order_gate", "pick_option", "clear_cart", "clarify", "not_found", "agent_llm"
+        "place_order_gate",
+        "pick_option",
+        "clear_cart",
+        "clarify",
+        "not_found",
+        "prefetch_options",
+        "agent_llm",
     ]:
         r = state.get("route", "agent_llm")
-        if r in {"place_order_gate", "pick_option", "clear_cart", "clarify", "not_found"}:
+        if r in {
+            "place_order_gate",
+            "pick_option",
+            "clear_cart",
+            "clarify",
+            "not_found",
+            "prefetch_options",
+        }:
             return r  # type: ignore[return-value]
         return "agent_llm"
 
@@ -1233,6 +1370,7 @@ def build_genie_graph(
     graph.add_node("clear_cart", clear_cart_node)
     graph.add_node("clarify", clarify_node)
     graph.add_node("not_found", not_found_node)
+    graph.add_node("prefetch_options", prefetch_options_node)
     graph.add_node("agent_llm", agent_llm)
     graph.add_node("execute_tools", execute_tools)
 
@@ -1243,6 +1381,7 @@ def build_genie_graph(
     graph.add_edge("clear_cart", END)
     graph.add_edge("clarify", END)
     graph.add_edge("not_found", END)
+    graph.add_edge("prefetch_options", "agent_llm")
     graph.add_conditional_edges("agent_llm", _route_after_llm)
     graph.add_conditional_edges("execute_tools", _route_after_tools)
 

@@ -12,6 +12,42 @@ from typing import Any
 _PRICE_RE = re.compile(r"(?:₹|rs\.?\s*|inr\s*)(\d{2,5})\b", re.IGNORECASE)
 _ETA_RE = re.compile(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes)\b", re.IGNORECASE)
 _BOLD_RE = re.compile(r"\*\*([^*]{2,60})\*\*")
+_DISH_CATEGORY_WORDS: tuple[str, ...] = (
+    "thali",
+    "biryani",
+    "dosa",
+    "paneer",
+    "paratha",
+    "idli",
+    "vada",
+    "upma",
+    "chaat",
+    "brownie",
+    "custard",
+    "rasmalai",
+    "gulab jamun",
+    "noodles",
+    "manchurian",
+    "khichdi",
+    "salad",
+    "pulao",
+    "bhature",
+    "pav bhaji",
+    "vada pav",
+    "dabeli",
+    "kathi roll",
+    "prawn",
+    "crab",
+    "fish",
+    "mutton",
+    "chicken",
+    "chinese",
+    "north indian",
+    "south indian",
+    "street food",
+    "seafood",
+    "desserts",
+)
 
 # Common non-entity labels that may appear in bold or title case in replies.
 _ALLOWED_GENERIC_LABELS: frozenset[str] = frozenset(
@@ -55,6 +91,7 @@ _RESTAURANT_HINT_RE = re.compile(
 class AllowedFacts:
     restaurants: set[str] = field(default_factory=set)
     dishes: set[str] = field(default_factory=set)
+    cuisines: set[str] = field(default_factory=set)
     prices: set[int] = field(default_factory=set)
     etas: set[int] = field(default_factory=set)
     has_any_results: bool = False
@@ -134,6 +171,8 @@ def collect_allowed_facts(
                 facts.raw_restaurants.append(r)
                 if r.get("name"):
                     facts.restaurants.add(_norm(str(r["name"])))
+                if r.get("cuisine"):
+                    facts.cuisines.add(_norm(str(r["cuisine"])))
                 if r.get("eta_minutes") is not None:
                     facts.etas.add(int(r["eta_minutes"]))
                 for d in r.get("matching_dishes") or []:
@@ -143,6 +182,8 @@ def collect_allowed_facts(
             if rest.get("name"):
                 facts.has_any_results = True
                 facts.restaurants.add(_norm(str(rest["name"])))
+            if rest.get("cuisine"):
+                facts.cuisines.add(_norm(str(rest["cuisine"])))
             if rest.get("eta_minutes") is not None:
                 facts.etas.add(int(rest["eta_minutes"]))
             for d in res.get("dishes") or []:
@@ -236,6 +277,27 @@ def validate_reply_grounding(
             tag = f"ungrounded_restaurant:{phrase}"
             if tag not in violations and f"ungrounded_entity:{phrase}" not in violations:
                 violations.append(tag)
+
+    # 5. Category/cuisine grounding: any dish category or cuisine word claimed in the reply
+    # (when tool results were shown) must appear in a shown dish name or restaurant cuisine.
+    if facts.dishes or facts.cuisines:
+        shown_text = " ".join(sorted(facts.dishes | facts.cuisines | facts.restaurants))
+        reply_low = reply.lower()
+        negation_re = re.compile(
+            r"\b(?:no|not|couldn't find|could not find|isn't|aren't|unavailable|without|free)\b"
+        )
+        for cat in _DISH_CATEGORY_WORDS:
+            pattern = re.compile(rf"\b{re.escape(cat)}(?:s|es)?\b", re.IGNORECASE)
+            m_cat = pattern.search(reply_low)
+            if not m_cat:
+                continue
+            # Skip negated mentions (e.g. "couldn't find biryani")
+            prefix = reply_low[max(0, m_cat.start() - 32) : m_cat.start()]
+            if negation_re.search(prefix):
+                continue
+            # Check singular form against shown dish names and restaurant cuisines
+            if cat not in shown_text:
+                violations.append(f"ungrounded_category:{cat}")
 
     return GroundingResult(ok=len(violations) == 0, violations=violations)
 

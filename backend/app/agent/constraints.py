@@ -122,6 +122,57 @@ def extract_session_constraints(text: str) -> tuple[list[str], int | None]:
     return sorted(allergens), budget_cap
 
 
+_BUDGET_CLEAR_RE = re.compile(
+    r"\b(?:no\s+budget(?:\s+limit)?|remove\s+(?:the\s+)?budget|clear\s+(?:the\s+)?budget|"
+    r"ignore\s+(?:the\s+)?budget|any\s+budget|budget\s+hatao|no\s+price\s+limit)\b",
+    re.IGNORECASE,
+)
+_BUDGET_UPDATE_PATTERNS: tuple[str, ...] = (
+    r"\b(?:raise|increase|bump|change|set|make|update)\s+(?:it|the\s+budget|my\s+budget|budget)"
+    r"\s+(?:to|at)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\b(?!\s*(?:min|mins|minute|minutes)\b)",
+    r"\b(?:budget|limit)\s*(?:of|is|to)?\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\s*(?:tak|max|limit)?\b"
+    r"(?!\s*(?:min|mins|minute|minutes)\b)",
+    r"(?:under|below|within|max|maximum|upto|up to|at most|less than)"
+    r"\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})(?!\s*(?:min|mins|minute|minutes|hr|hour|hours)\b)",
+    r"(?:₹|rs\.?|inr)\s*(\d{2,5})\s*(?:or less|max|budget|limit|tak)",
+    r"<=\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})(?!\s*(?:min|mins|minute|minutes)\b)",
+)
+_ETA_CLEAR_RE = re.compile(
+    r"\b(?:no\s+(?:time|eta|delivery\s+time)\s+limit|ignore\s+(?:the\s+)?(?:time|eta)|"
+    r"remove\s+(?:the\s+)?(?:time|eta)\s+limit|any\s+time)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_budget_update(text: str) -> tuple[bool, int | None]:
+    """Return (has_update, new_cap) for an explicit user budget statement.
+
+    Unlike allergens/diet (always tighten-only), the user may explicitly raise or
+    clear their own session budget cap ('raise it to 600', 'no budget limit',
+    'budget 500 tak').
+    """
+    lower = (text or "").lower()
+    if _BUDGET_CLEAR_RE.search(lower):
+        return True, None
+    for pattern in _BUDGET_UPDATE_PATTERNS:
+        m = re.search(pattern, lower)
+        if m:
+            val = int(m.group(1))
+            if val > 0:
+                return True, val
+    return False, None
+
+
+def extract_eta_update(text: str) -> tuple[bool, int | None]:
+    """Return (has_update, new_eta_cap) for an explicit user ETA statement."""
+    if _ETA_CLEAR_RE.search(text or ""):
+        return True, None
+    val = extract_eta_cap(text)
+    if val is not None:
+        return True, val
+    return False, None
+
+
 def merge_budget_caps(existing: int | None, new_cap: int | None) -> int | None:
     """Session budget caps only tighten (take the smaller cap)."""
     if existing is None:

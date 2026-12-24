@@ -110,6 +110,20 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "text": "30 minute mein veg dosa chahiye",
             "expect": {"diet_ok": True, "max_eta": 30},
         },
+        {
+            "id": "adv_budget_cap_hides_thali",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "spicy veg under 300",
+            "follow_up": "thali near me",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_budget_raise_to_600",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "spicy veg under 300",
+            "follow_up": "raise it to 600",
+            "expect": {"diet_ok": True, "max_total": 600},
+        },
     ]
 
 

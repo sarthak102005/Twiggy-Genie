@@ -338,6 +338,12 @@ async def chat_stream(
             tool_ms = int(final_state.get("tool_ms", 0))
             retry_ms = int(final_state.get("retry_ms", 0))
             with get_session_factory()() as persist_db:
+                # Sync replaceable session budget cap back to the cart row so add_to_cart
+                # immediately honors raised or cleared caps (allergens stay tighten-only).
+                p_cart = cart_service.get_or_create_cart(persist_db, user.id)
+                new_bcap = final_state.get("budget_cap")
+                if p_cart.budget_cap != new_bcap:
+                    p_cart.budget_cap = new_bcap
                 persist_db.add(
                     ChatMessage(
                         id=str(uuid.uuid4()),

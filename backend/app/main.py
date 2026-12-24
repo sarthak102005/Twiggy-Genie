@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.chat_routes import router as chat_router
 from app.api.routes import router as api_router
@@ -21,6 +22,21 @@ from app.mcp.server import create_mcp_asgi_app, mcp_server
 
 configure_logging()
 logger = logging.getLogger(__name__)
+
+
+class _NormalizeMcpPathMiddleware:
+    """Rewrite exact `/mcp` to `/mcp/` so all HTTP methods hit the MCP mount with zero redirect."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("path") == "/mcp":
+            scope = dict(scope)
+            scope["path"] = "/mcp/"
+            if "raw_path" in scope:
+                scope["raw_path"] = b"/mcp/"
+        await self.app(scope, receive, send)
 
 
 def create_app() -> FastAPI:
@@ -105,7 +121,9 @@ def create_app() -> FastAPI:
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    @app.get("/{full_path:path}", include_in_schema=False)
+    app.add_middleware(_NormalizeMcpPathMiddleware)
+
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def spa_fallback(full_path: str) -> Response:
         if (
             full_path == "healthz"

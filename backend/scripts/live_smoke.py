@@ -5,12 +5,16 @@ Usage (from backend/):
 """
 
 import argparse
+import asyncio
 import json
 import sys
 import time
 from typing import Any
 
 import httpx
+import httpx2
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 
 def _eval_token(base_url: str, *, diet: str, city: str, allergens: list[str]) -> str:
@@ -107,11 +111,43 @@ def _print_turn(label: str, user_msg: str, res: dict[str, Any]) -> None:
     print(f"Genie  : {res['reply']}")
 
 
+def _verify_mcp_exact_path(base_url: str, token: str) -> None:
+    """Verify official MCP Python client works at exact /mcp (no trailing slash, no redirect)."""
+    mcp_url = f"{base_url.rstrip('/')}/mcp"
+    start = time.perf_counter()
+
+    async def _run() -> tuple[int, bool]:
+        async with httpx2.AsyncClient(
+            headers={"Authorization": f"Bearer {token}"},
+            follow_redirects=False,
+            timeout=30.0,
+        ) as http_client:
+            async with streamable_http_client(mcp_url, http_client=http_client) as streams:
+                read_stream, write_stream = streams[0], streams[1]
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    tools_res = await session.list_tools()
+                    call_res = await session.call_tool("view_cart", {})
+                    return len(tools_res.tools), bool(call_res.is_error)
+
+    tool_count, is_err = asyncio.run(_run())
+    ms = int((time.perf_counter() - start) * 1000)
+    print(f"\n=== 0. MCP client check at {mcp_url} ===")
+    print(f"Latency: {ms} ms | Tools: {tool_count} | view_cart isError: {is_err}")
+    if tool_count != 8 or is_err:
+        print("MCP exact-path check FAILED!")
+        sys.exit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live 5-conversation smoke test for Twiggy Genie")
     parser.add_argument("--base-url", required=True, help="Deployed Render base URL")
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
+
+    # 0. Official MCP Python client against exact /mcp (no trailing slash, no redirect)
+    t_mcp = _eval_token(base, diet="veg", city="Bengaluru", allergens=["peanut"])
+    _verify_mcp_exact_path(base, t_mcp)
 
     # 1. Vague request -> clarifying question
     t1 = _eval_token(base, diet="veg", city="Bengaluru", allergens=["peanut"])

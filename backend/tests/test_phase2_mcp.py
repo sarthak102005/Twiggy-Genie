@@ -227,3 +227,61 @@ def test_mcp_minimal_calls_and_adversarial_no_description_leak(mcp_client: TestC
         raw_desc = desc_by_id[rid]
         if raw_desc:
             assert raw_desc not in text
+
+
+def test_mcp_exact_path_methods_and_no_redirect(mcp_client: TestClient) -> None:
+    """POST, GET, and DELETE on both /mcp and /mcp/ must hit MCP auth (401), never 405/404/307."""
+    for path in ("/mcp", "/mcp/"):
+        for method in ("POST", "GET", "DELETE"):
+            resp = mcp_client.request(
+                method,
+                path,
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+                if method == "POST"
+                else None,
+                follow_redirects=False,
+            )
+            assert resp.status_code == 401, f"{method} {path} returned {resp.status_code}"
+            assert "Bearer token required" in resp.text
+
+    # SPA fallback accepts only GET/HEAD, never POST on arbitrary paths
+    spa_post = mcp_client.post("/some-frontend-route", follow_redirects=False)
+    assert spa_post.status_code == 405
+
+
+def test_official_mcp_python_client_against_exact_mcp_path(mcp_client: TestClient) -> None:
+    """Official mcp==2.4.0 streamable_http_client works against exact /mcp (no trailing slash)."""
+    import asyncio
+
+    import httpx2
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    tok = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru"},
+    ).json()["token"]
+
+    async def _run() -> tuple[int, bool]:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tok}"},
+            follow_redirects=False,
+        ) as http_client:
+            async with streamable_http_client(
+                "http://testserver/mcp",
+                http_client=http_client,
+            ) as streams:
+                read_stream, write_stream = streams[0], streams[1]
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    tools_res = await session.list_tools()
+                    call_res = await session.call_tool("search_restaurants", {"limit": 1})
+                    return len(tools_res.tools), bool(call_res.is_error)
+
+    tool_count, is_err = asyncio.run(_run())
+    assert tool_count == 8
+    assert is_err is False
+

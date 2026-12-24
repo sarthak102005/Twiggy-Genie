@@ -89,6 +89,7 @@ def _load_session_context(
     shown_confirmation_id: str | None = None
     seen_preview = False
     last_options: list[dict[str, Any]] = []
+    last_search: dict[str, Any] | None = None
     budget_cap: int | None = None
     max_eta_min: int | None = None
     seen_budget = False
@@ -104,6 +105,8 @@ def _load_session_context(
             seen_preview = True
         if not last_options and cj.get("last_options"):
             last_options = list(cj["last_options"])
+        if last_search is None and cj.get("last_search"):
+            last_search = dict(cj["last_search"])
         if not seen_budget and "budget_cap" in cj:
             budget_cap = cj["budget_cap"]
             seen_budget = True
@@ -120,6 +123,7 @@ def _load_session_context(
         budget_cap,
         session_allergens,
         max_eta_min,
+        last_search,
     )
 
 
@@ -138,6 +142,7 @@ def get_chat_history(
         persisted_budget_cap,
         persisted_allergens,
         persisted_max_eta,
+        _,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.build_cart_response(
         db, profile, cart_service.get_or_create_cart(db, user.id)
@@ -254,6 +259,7 @@ async def chat_stream(
         persisted_budget_cap,
         persisted_allergens,
         persisted_max_eta,
+        persisted_last_search,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.view_cart(db, profile)
 
@@ -311,6 +317,7 @@ async def chat_stream(
         "shown_confirmation_id": shown_confirmation_id,
         "requested_confirmation_id": payload.confirmation_id,
         "last_options": last_options,
+        "last_search": persisted_last_search,
         "tool_trace": [],
     }
 
@@ -359,10 +366,12 @@ async def chat_stream(
                                 (final_state.get("pending_preview") or {}).get("confirmation_id")
                             ),
                             "last_options": final_state.get("last_options") or [],
+                            "last_search": final_state.get("last_search"),
                             "session_allergens": final_state.get("session_allergens") or [],
                             "budget_cap": final_state.get("budget_cap"),
                             "max_eta_min": final_state.get("max_eta_min"),
                             "hallucinated_entities": hallucinated_entities,
+                            "hallucinated_violations": hallucinated_violations,
                         },
                     )
                 )

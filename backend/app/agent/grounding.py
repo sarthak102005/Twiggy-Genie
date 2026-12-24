@@ -95,6 +95,7 @@ class AllowedFacts:
     prices: set[int] = field(default_factory=set)
     etas: set[int] = field(default_factory=set)
     has_any_results: bool = False
+    search_ran: bool = False
     raw_restaurants: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -119,6 +120,7 @@ def collect_allowed_facts(
     pending_preview: dict[str, Any] | None = None,
     budget_cap: int | None = None,
     default_budget: int | None = None,
+    last_options: list[dict[str, Any]] | None = None,
 ) -> AllowedFacts:
     """Gather every grounded restaurant name, dish name, price, and ETA in this turn."""
     facts = AllowedFacts()
@@ -149,6 +151,15 @@ def collect_allowed_facts(
 
     if cart:
         _add_cart(cart)
+    for opt in last_options or []:
+        # Include dishes already shown to this user in this session so follow-up
+        # replies referencing them are not falsely flagged. Do NOT mark
+        # has_any_results or raw_restaurants, which reflect this turn's searches only.
+        if opt.get("restaurant_name"):
+            facts.restaurants.add(_norm(str(opt["restaurant_name"])))
+        if opt.get("cuisine"):
+            facts.cuisines.add(_norm(str(opt["cuisine"])))
+        _add_dish(opt)
     if pending_preview:
         snap = pending_preview.get("snapshot") or {}
         if snap.get("restaurant_name"):
@@ -166,6 +177,7 @@ def collect_allowed_facts(
         tname = entry.get("tool")
         res = entry.get("result") or {}
         if tname == "search_restaurants":
+            facts.search_ran = True
             for r in res.get("restaurants") or []:
                 facts.has_any_results = True
                 facts.raw_restaurants.append(r)
@@ -178,6 +190,7 @@ def collect_allowed_facts(
                 for d in r.get("matching_dishes") or []:
                     _add_dish(d)
         elif tname == "get_menu":
+            facts.search_ran = True
             rest = res.get("restaurant") or {}
             if rest.get("name"):
                 facts.has_any_results = True
@@ -305,10 +318,12 @@ def validate_reply_grounding(
 def build_grounded_template_reply(facts: AllowedFacts, user_text: str = "") -> str:
     """Build a guaranteed-grounded reply strictly from tool results (no hallucination)."""
     if not facts.raw_restaurants:
-        return (
-            "I couldn't find an exact match for that in our database. "
-            "Could you try a different dish, cuisine, or budget?"
-        )
+        if facts.search_ran:
+            return (
+                "I couldn't find an exact match for that in our database. "
+                "Could you try a different dish, cuisine, or budget?"
+            )
+        return "Sorry, I didn't catch that. Tell me a dish, cuisine or budget."
 
     lines = ["Here are real safe options available right now:"]
     for r in facts.raw_restaurants[:3]:

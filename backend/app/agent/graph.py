@@ -25,6 +25,7 @@ from app.agent.constraints import (
     extract_session_constraints,
     extract_spice_constraints,
     format_history_plain_text,
+    is_cap_only_update,
     is_strict_affirmative,
     merge_budget_caps,
     merge_eta_caps,
@@ -105,9 +106,11 @@ class AgentState(TypedDict, total=False):
     shown_confirmation_id: str | None
     requested_confirmation_id: str | None
     last_options: list[dict[str, Any]]
+    last_search: dict[str, Any] | None
     candidate_options: list[dict[str, Any]]
     picked_option: dict[str, Any] | None
     picked_qty: int
+    cap_update_kind: str | None
     # Timing split (ms)
     turn_deadline: float
     model_ms: int
@@ -293,6 +296,29 @@ def build_genie_graph(
                 "last_options": last_options,
                 "hallucinated_entities": 0,
                 "route": "clear_cart",
+            }
+
+        # Deterministic cap-only update ("raise it to 600", "no budget limit",
+        # "make it 30 minutes", "budget 500 tak") — 0 LLM calls!
+        spice_updated = min_spice is not None or max_spice is not None
+        if (budget_updated or eta_updated or spice_updated) and is_cap_only_update(text):
+            cap_kind = (
+                "budget" if budget_updated else ("eta" if eta_updated else "spice")
+            )
+            return {
+                "pending_preview": pending,
+                "session_allergens": merged_allergens,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "min_spice": min_spice if spice_updated else state.get("min_spice"),
+                "max_spice": max_spice if spice_updated else state.get("max_spice"),
+                "last_options": last_options,
+                "last_search": state.get("last_search"),
+                "cap_update_kind": cap_kind,
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "tool_trace": list(state.get("tool_trace") or []),
+                "route": "cap_update",
             }
 
         # Check clarifying question before calling the LLM
@@ -688,6 +714,11 @@ def build_genie_graph(
                 if locked_opts:
                     await _emit("options", {"options": locked_opts})
 
+        if kind in {"dish", "cuisine"} and val:
+            saved_last_search: dict[str, Any] | None = {"kind": kind, "value": val}
+        else:
+            saved_last_search = state.get("last_search")
+
         # If empty while a session preference cap (budget, ETA, or spice) is active,
         # re-run WITHOUT those caps (keeping diet + ALL allergens strictly enforced!)
         # so we never falsely say "couldn't find" when a cap hid real dishes.
@@ -756,6 +787,7 @@ def build_genie_graph(
                             "tool_calls": int(state.get("tool_calls", 0)) + 2,
                             "tool_ms": tool_ms,
                             "last_options": top3,
+                            "last_search": saved_last_search,
                             "candidate_options": top3,
                             "options_locked": True,
                             "alternatives_only": True,
@@ -780,6 +812,7 @@ def build_genie_graph(
                             "tool_calls": int(state.get("tool_calls", 0)) + 2,
                             "tool_ms": tool_ms,
                             "last_options": top3,
+                            "last_search": saved_last_search,
                             "candidate_options": top3,
                             "options_locked": True,
                             "alternatives_only": True,
@@ -807,6 +840,7 @@ def build_genie_graph(
                             "tool_calls": int(state.get("tool_calls", 0)) + 2,
                             "tool_ms": tool_ms,
                             "last_options": top3,
+                            "last_search": saved_last_search,
                             "candidate_options": top3,
                             "options_locked": True,
                             "alternatives_only": True,
@@ -833,9 +867,209 @@ def build_genie_graph(
             "tool_calls": int(state.get("tool_calls", 0)) + 1,
             "tool_ms": tool_ms,
             "last_options": locked_opts or list(state.get("last_options") or []),
+            "last_search": saved_last_search,
             "candidate_options": locked_opts or list(state.get("candidate_options") or []),
             "options_locked": bool(locked_opts),
             "route": "agent_llm",
+        }
+
+    async def cap_update_node(state: AgentState) -> dict[str, Any]:
+        """Handle cap-only updates deterministically (0 LLM calls) and rerun last_search."""
+        cap_kind = state.get("cap_update_kind") or "budget"
+        budget_cap = state.get("budget_cap")
+        max_eta_min = state.get("max_eta_min")
+        min_spice = state.get("min_spice")
+        max_spice = state.get("max_spice")
+        if cap_kind == "budget":
+            limit_msg = (
+                f"Budget limit is now ₹{int(budget_cap)}."
+                if budget_cap is not None
+                else "Budget limit cleared."
+            )
+            has_new_cap = budget_cap is not None
+        elif cap_kind == "eta":
+            limit_msg = (
+                f"Delivery time limit is now {int(max_eta_min)} minutes."
+                if max_eta_min is not None
+                else "Delivery time limit cleared."
+            )
+            has_new_cap = max_eta_min is not None
+        else:
+            limit_msg = (
+                f"Spice preference updated (min {int(min_spice)})."
+                if min_spice is not None
+                else (
+                    f"Spice preference updated (max {int(max_spice)})."
+                    if max_spice is not None
+                    else "Spice preference cleared."
+                )
+            )
+            has_new_cap = min_spice is not None or max_spice is not None
+
+        last_search = state.get("last_search")
+        if not last_search or not last_search.get("value"):
+            reply = f"{limit_msg} What would you like to order?"
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "route": "done"}
+
+        kind = str(last_search.get("kind") or "dish")
+        val = str(last_search.get("value") or "").strip()
+        args: dict[str, Any] = {"limit": 5}
+        if kind == "cuisine":
+            args["cuisine"] = val
+        else:
+            args["query"] = val
+        if state.get("session_allergens"):
+            args["exclude_allergens"] = list(state["session_allergens"])
+        if budget_cap is not None:
+            args["max_price"] = budget_cap
+        if max_eta_min is not None:
+            args["max_eta_min"] = max_eta_min
+        if min_spice is not None:
+            args["min_spice"] = min_spice
+        if max_spice is not None:
+            args["max_spice"] = max_spice
+
+        trace = list(state.get("tool_trace") or [])
+        await _emit("tool_start", {"tool": "search_restaurants", "arguments": args})
+        t_start = time.perf_counter()
+        is_err, payload = await mcp_client.call_tool("search_restaurants", args)
+        tool_ms = int(state.get("tool_ms", 0)) + int((time.perf_counter() - t_start) * 1000)
+        await _emit(
+            "tool_result",
+            {"tool": "search_restaurants", "is_error": is_err, "result": payload},
+        )
+        trace.append(
+            {"tool": "search_restaurants", "arguments": args, "is_error": is_err, "result": payload}
+        )
+
+        opts: list[dict[str, Any]] = []
+        if not is_err and (payload.get("restaurants") or []):
+            t_low = val.lower()
+            filtered_rests: list[dict[str, Any]] = []
+            for r in payload.get("restaurants") or []:
+                c_match = kind == "cuisine" or t_low in str(r.get("cuisine") or "").lower()
+                dishes = [
+                    d
+                    for d in (r.get("matching_dishes") or [])
+                    if c_match or t_low in str(d.get("name") or "").lower()
+                ]
+                if dishes:
+                    filtered_rests.append({**r, "matching_dishes": dishes})
+            if filtered_rests:
+                opts = extract_options_from_tool_result(
+                    "search_restaurants", {"restaurants": filtered_rests}, max_options=5
+                )
+
+        if opts:
+            await _emit("options", {"options": opts})
+            within_part = "within it" if has_new_cap else "available now"
+            reply = f"{limit_msg} Here are {val} options {within_part}."
+            await _emit("token", {"text": reply})
+            return {
+                "tool_trace": trace,
+                "tool_calls": int(state.get("tool_calls", 0)) + 1,
+                "tool_ms": tool_ms,
+                "last_options": opts,
+                "candidate_options": opts,
+                "last_search": {"kind": kind, "value": val},
+                "options_locked": True,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        # Still empty under the new cap -> re-run without preference caps (keep diet & allergens!)
+        has_any_cap = (
+            budget_cap is not None
+            or max_eta_min is not None
+            or min_spice is not None
+            or max_spice is not None
+        )
+        if has_any_cap:
+            uncapped_args: dict[str, Any] = {"limit": 10}
+            if kind == "cuisine":
+                uncapped_args["cuisine"] = val
+            else:
+                uncapped_args["query"] = val
+            if state.get("session_allergens"):
+                uncapped_args["exclude_allergens"] = list(state["session_allergens"])
+            await _emit("tool_start", {"tool": "search_restaurants", "arguments": uncapped_args})
+            u_err, u_payload = await mcp_client.call_tool("search_restaurants", uncapped_args)
+            await _emit(
+                "tool_result",
+                {"tool": "search_restaurants", "is_error": u_err, "result": u_payload},
+            )
+            trace.append(
+                {
+                    "tool": "search_restaurants",
+                    "arguments": uncapped_args,
+                    "is_error": u_err,
+                    "result": u_payload,
+                }
+            )
+            if not u_err and (u_payload.get("restaurants") or []):
+                t_low = val.lower()
+                u_rests: list[dict[str, Any]] = []
+                for r in u_payload.get("restaurants") or []:
+                    c_match = kind == "cuisine" or t_low in str(r.get("cuisine") or "").lower()
+                    u_dishes = [
+                        d
+                        for d in (r.get("matching_dishes") or [])
+                        if c_match or t_low in str(d.get("name") or "").lower()
+                    ]
+                    if u_dishes:
+                        u_rests.append({**r, "matching_dishes": u_dishes})
+                if u_rests:
+                    u_opts = extract_options_from_tool_result(
+                        "search_restaurants", {"restaurants": u_rests}, max_options=20
+                    )
+                    if budget_cap is not None:
+                        u_opts.sort(key=lambda o: int(o.get("price") or 0))
+                        top3 = u_opts[:3]
+                        min_price = int(top3[0].get("price") or 0)
+                        reply = (
+                            f"{limit_msg} Nearest {val} options start at ₹{min_price}, "
+                            f"still above ₹{int(budget_cap)}."
+                        )
+                    elif max_eta_min is not None:
+                        u_opts.sort(key=lambda o: int(o.get("eta_minutes") or 999))
+                        top3 = u_opts[:3]
+                        min_eta = int(top3[0].get("eta_minutes") or 0)
+                        reply = (
+                            f"{limit_msg} Fastest {val} options start at about "
+                            f"{min_eta} minutes, still longer than {int(max_eta_min)} minutes."
+                        )
+                    else:
+                        u_opts.sort(key=lambda o: int(o.get("price") or 0))
+                        top3 = u_opts[:3]
+                        reply = (
+                            f"{limit_msg} No {val} options match that spice level, "
+                            "so here are the closest safe options."
+                        )
+                    await _emit("options", {"options": top3})
+                    await _emit("token", {"text": reply})
+                    return {
+                        "tool_trace": trace,
+                        "tool_calls": int(state.get("tool_calls", 0)) + 2,
+                        "tool_ms": tool_ms,
+                        "last_options": top3,
+                        "candidate_options": top3,
+                        "last_search": {"kind": kind, "value": val},
+                        "options_locked": True,
+                        "alternatives_only": True,
+                        "final_reply": reply,
+                        "route": "done",
+                    }
+
+        reply = f"{limit_msg} What else would you like to try?"
+        await _emit("token", {"text": reply})
+        return {
+            "tool_trace": trace,
+            "tool_calls": int(state.get("tool_calls", 0)) + 1,
+            "tool_ms": tool_ms,
+            "last_search": {"kind": kind, "value": val},
+            "final_reply": reply,
+            "route": "done",
         }
 
     async def clarify_node(state: AgentState) -> dict[str, Any]:
@@ -1029,6 +1263,7 @@ def build_genie_graph(
             pending_preview=state.get("pending_preview"),
             budget_cap=state.get("budget_cap"),
             default_budget=state.get("default_budget"),
+            last_options=state.get("last_options") or [],
         )
         check = validate_reply_grounding(reply, facts, user_text=state.get("user_text", ""))
         hallucinated = int(state.get("hallucinated_entities", 0))
@@ -1519,6 +1754,7 @@ def build_genie_graph(
         "place_order_gate",
         "pick_option",
         "clear_cart",
+        "cap_update",
         "clarify",
         "not_found",
         "prefetch_options",
@@ -1529,6 +1765,7 @@ def build_genie_graph(
             "place_order_gate",
             "pick_option",
             "clear_cart",
+            "cap_update",
             "clarify",
             "not_found",
             "prefetch_options",
@@ -1554,6 +1791,7 @@ def build_genie_graph(
     graph.add_node("place_order_gate", place_order_gate)
     graph.add_node("pick_option", pick_option_node)
     graph.add_node("clear_cart", clear_cart_node)
+    graph.add_node("cap_update", cap_update_node)
     graph.add_node("clarify", clarify_node)
     graph.add_node("not_found", not_found_node)
     graph.add_node("prefetch_options", prefetch_options_node)
@@ -1565,6 +1803,7 @@ def build_genie_graph(
     graph.add_edge("place_order_gate", END)
     graph.add_edge("pick_option", END)
     graph.add_edge("clear_cart", END)
+    graph.add_edge("cap_update", END)
     graph.add_edge("clarify", END)
     graph.add_edge("not_found", END)
     graph.add_conditional_edges("prefetch_options", _route_after_tools)

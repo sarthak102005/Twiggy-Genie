@@ -152,6 +152,7 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
     trace: list[dict[str, Any]] = []
     models: list[str] = []
     hallucinated = 0
+    hallucinated_violations: list[str] = []
     has_preview = False
     model_ms = 0
     tool_ms = 0
@@ -187,6 +188,7 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
                 elif ev == "done":
                     models = list(data.get("models_used") or [])
                     hallucinated = int(data.get("hallucinated_entities", 0))
+                    hallucinated_violations = list(data.get("hallucinated_violations") or [])
                     model_ms = int(data.get("model_ms", 0))
                     tool_ms = int(data.get("tool_ms", 0))
                     retry_ms = int(data.get("retry_ms", 0))
@@ -198,6 +200,7 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
         "tool_trace": trace,
         "models_used": models,
         "hallucinated_entities": hallucinated,
+        "hallucinated_violations": hallucinated_violations,
         "has_preview": has_preview,
         "latency_ms": total_ms,
         "timing": {

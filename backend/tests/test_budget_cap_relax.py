@@ -258,3 +258,197 @@ def test_chat_cannot_relax_profile_or_session_allergens_or_diet() -> None:
     assert "soy" in t2["session_allergens"]
     assert "peanut" in t2["profile_allergens"]
     assert t2["diet"] == "veg"
+
+
+def test_three_message_flow_cap_300_thali_raise_to_600() -> None:
+    mcp = _FakeMcpClient()
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(name: str, data: dict[str, Any]) -> None:
+        events.append((name, data))
+
+    llm_calls = 0
+
+    class _CountingLLM:
+        async def complete(self, **kwargs: Any) -> LLMResponse:
+            nonlocal llm_calls
+            llm_calls += 1
+            return LLMResponse(
+                content="Budget set.",
+                tool_calls=[],
+                provider="mock",
+                model="mock-1",
+                input_tokens=20,
+                output_tokens=5,
+                latency_ms=1,
+            )
+
+    graph = build_genie_graph(mcp_client=mcp, llm_router=_CountingLLM(), emit=emit)  # type: ignore[arg-type]
+
+    # Message 1: cap 300 (no previous search)
+    m1 = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "budget 300",
+                "confirm_pressed": False,
+                "diet": "veg",
+                "city": "Delhi",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "budget_cap": None,
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "history": [],
+                "last_options": [],
+                "last_search": None,
+                "tool_trace": [],
+            }
+        )
+    )
+    assert m1["budget_cap"] == 300
+    assert m1["final_reply"] == "Budget limit is now ₹300. What would you like to order?"
+    assert "couldn't find" not in m1["final_reply"].lower()
+    assert llm_calls == 0
+
+    # Message 2: "thali near me" explains cap 300 & persists last_search="thali"
+    m2 = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "thali near me",
+                "confirm_pressed": False,
+                "diet": "veg",
+                "city": "Delhi",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "budget_cap": m1["budget_cap"],
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "history": [],
+                "last_options": m1.get("last_options") or [],
+                "last_search": m1.get("last_search"),
+                "tool_trace": [],
+            }
+        )
+    )
+    assert "₹395" in m2["final_reply"]
+    assert m2["last_search"] == {"kind": "dish", "value": "thali"}
+    assert llm_calls == 0
+
+    # Message 3: "raise it to 600" reruns last_search deterministically (0 LLM calls)
+    events.clear()
+    m3 = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "raise it to 600",
+                "confirm_pressed": False,
+                "diet": "veg",
+                "city": "Delhi",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "budget_cap": m2["budget_cap"],
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "history": [],
+                "last_options": m2.get("last_options") or [],
+                "last_search": m2.get("last_search"),
+                "tool_trace": [],
+            }
+        )
+    )
+    assert m3["budget_cap"] == 600
+    assert "Budget limit is now ₹600." in m3["final_reply"]
+    assert "thali" in m3["final_reply"].lower()
+    assert len(m3["last_options"]) == 2
+    assert any(ev == "options" for ev, _ in events)
+    assert llm_calls == 0
+
+
+def test_no_budget_limit_after_search_and_cap_change_without_search() -> None:
+    mcp = _FakeMcpClient()
+    graph = build_genie_graph(mcp_client=mcp, llm_router=_NoCallLLM())  # type: ignore[arg-type]
+
+    # "no budget limit" after a previous thali search reruns without max_price
+    out = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "no budget limit",
+                "confirm_pressed": False,
+                "diet": "veg",
+                "city": "Delhi",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "budget_cap": 300,
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "history": [],
+                "last_options": [],
+                "last_search": {"kind": "dish", "value": "thali"},
+                "tool_trace": [],
+            }
+        )
+    )
+    assert out["budget_cap"] is None
+    assert "Budget limit cleared." in out["final_reply"]
+    assert len(out["last_options"]) == 2
+    assert "max_price" not in mcp.calls[-1][1]
+
+    # Cap change with NO previous search never says "couldn't find"
+    out_no_search = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "raise it to 600",
+                "confirm_pressed": False,
+                "diet": "veg",
+                "city": "Delhi",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "budget_cap": 300,
+                "cart": {"items": [], "total": 0},
+                "pending_preview": None,
+                "history": [],
+                "last_options": [],
+                "last_search": None,
+                "tool_trace": [],
+            }
+        )
+    )
+    assert out_no_search["budget_cap"] == 600
+    assert out_no_search["final_reply"] == "Budget limit is now ₹600. What would you like to order?"
+    assert "couldn't find" not in out_no_search["final_reply"].lower()
+
+
+def test_grounding_allows_persisted_last_options_but_flags_never_shown_dish() -> None:
+    from app.agent.grounding import (
+        build_grounded_template_reply,
+        collect_allowed_facts,
+        validate_reply_grounding,
+    )
+
+    shown = [
+        {
+            "dish_id": "D0505",
+            "name": "Vada Pav",
+            "restaurant_name": "Dosa Cafe 21",
+            "price": 92,
+            "eta_minutes": 22,
+        }
+    ]
+    facts = collect_allowed_facts(tool_trace=[], last_options=shown)
+
+    # Already-shown option is grounded even with empty tool_trace
+    ok_res = validate_reply_grounding(
+        "You can still pick Vada Pav from Dosa Cafe 21 for ₹92.", facts
+    )
+    assert ok_res.ok, ok_res.violations
+
+    # Never-shown dish/restaurant/price is STILL flagged
+    bad_res = validate_reply_grounding(
+        "Try **Truffle Biryani** from **Fake Spice Palace** for ₹799.", facts
+    )
+    assert not bad_res.ok
+    assert any("799" in v for v in bad_res.violations)
+
+    # Empty facts with NO search run this turn -> neutral fallback, NOT "couldn't find"
+    empty_reply = build_grounded_template_reply(facts)
+    assert empty_reply == "Sorry, I didn't catch that. Tell me a dish, cuisine or budget."
+    assert "couldn't find" not in empty_reply.lower()

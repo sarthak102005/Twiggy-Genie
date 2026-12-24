@@ -173,6 +173,33 @@ def extract_eta_update(text: str) -> tuple[bool, int | None]:
     return False, None
 
 
+_CAP_ONLY_FILLER_RE = re.compile(
+    r"\b(?:raise|increase|bump|change|set|make|update|keep|put|it|to|at|the|my|a|an|for|is|now|"
+    r"budget|limit|price|cap|time|eta|delivery|min|mins|minute|minutes|half|hour|aadhe|adhe|ghante|"
+    r"tak|max|maximum|under|below|within|upto|up|at most|less|than|or|no|remove|clear|ignore|"
+    r"any|hatao|please|pls|ok|okay|actually|instead|arriving|arrive|deliver|in|mein|me|ke|andar|"
+    r"rs|inr|rupees|spicy|hot|mild|not|extra|very|kam|tikha|teekha|spice|level)\b"
+    r"|₹|\d+|[.,!?:\-]",
+    re.IGNORECASE,
+)
+
+
+def is_cap_only_update(text: str) -> bool:
+    """Return True when a message only updates/clears a session cap (budget, ETA, or spice)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    b_upd, _ = extract_budget_update(cleaned)
+    e_upd, _ = extract_eta_update(cleaned)
+    min_s, max_s = extract_spice_constraints(cleaned)
+    if not (b_upd or e_upd or min_s is not None or max_s is not None):
+        return False
+    # After stripping cap/filler words, punctuation, and numbers, nothing substantive may remain.
+    leftover = _CAP_ONLY_FILLER_RE.sub("", cleaned)
+    leftover = re.sub(r"\s+", "", leftover)
+    return len(leftover) == 0
+
+
 def merge_budget_caps(existing: int | None, new_cap: int | None) -> int | None:
     """Session budget caps only tighten (take the smaller cap)."""
     if existing is None:

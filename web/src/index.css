@@ -2,12 +2,51 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --color-page: #f3f1ed;
+  --color-surface: #ffffff;
+  --color-surface-soft: #f7f5f2;
+  --color-line: #e6e2dc;
+  --color-ink: #161616;
+  --color-muted: #5c5a55;
+  --color-charcoal: #1b1b1d;
+  --color-action: #d9521b;
+  --color-action-hover: #bf4615;
+  --color-safe: #166534;
+  --color-safe-bg: #ecfdf3;
+  --color-allergen: #8a4b08;
+  --color-allergen-bg: #fef3c7;
+  --color-blocked: #991b1b;
+  --color-blocked-bg: #fee2e2;
+  --radius-card: 24px;
+  --shadow-soft: 0 8px 30px -12px rgba(22, 22, 22, 0.08);
+}
+
 @layer base {
+  html,
+  body {
+    background-color: var(--color-page);
+    color: var(--color-ink);
+  }
+
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  textarea:focus-visible {
-    @apply outline-none ring-2 ring-orange-500 ring-offset-1;
+  textarea:focus-visible,
+  summary:focus-visible {
+    @apply outline-none ring-2 ring-action ring-offset-2 ring-offset-surface;
+  }
+}
+
+@layer components {
+  .card-panel {
+    @apply bg-surface rounded-card border border-line shadow-soft;
+  }
+  .icon-btn {
+    @apply inline-flex items-center justify-center w-9 h-9 rounded-xl border border-line bg-surface text-ink hover:bg-surface-soft transition disabled:opacity-40;
+  }
+  .stat-chip {
+    @apply inline-flex items-center gap-1 rounded-full bg-surface-soft text-ink px-2.5 py-0.5 text-[11px] font-medium border border-line;
   }
 }

@@ -194,6 +194,12 @@ Final clean 58-case live run on deployed **`ea39844`** (`backend/evals/results.m
 
 ---
 
+## Screenshots
+Redesigned warm-grey UI (`#F3F1ED` page, `24px` rounded white panels, dark charcoal preview card with orange actions, WCAG AA contrast checked):
+
+![Desktop view](docs/screenshots/desktop-auth.png)
+![Phone view](docs/screenshots/phone-auth.png)
+
 ## Known Limitations
 - **Verified with Cursor (MCP Streamable HTTP) on 2026-12-24**: connect, search, add to cart, preview, place order, replayed confirmation rejected; Claude Desktop config provided, not tested by me.
 - **Allergen sweep verified**: automated sweep (`test_allergen_sweep_all_120_restaurants_all_single_allergens`) checks all **120 restaurants × 7 single allergens (840 `get_menu` checks)** with **0 leaks**.

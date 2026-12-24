@@ -75,6 +75,7 @@ def search_restaurants_with_notes(
     query: str | None = None,
     cuisine: str | None = None,
     veg_only: bool = False,
+    min_price: int | None = None,
     max_price: int | None = None,
     min_rating: float | None = None,
     max_eta_min: int | None = None,
@@ -146,6 +147,8 @@ def search_restaurants_with_notes(
                 dish_allergens=d.allergens or [],
             ):
                 continue
+            if min_price is not None and d.price < min_price:
+                continue
             if max_price is not None and d.price > max_price:
                 continue
             if min_spice is not None and d.spice_level < min_spice:
@@ -200,6 +203,7 @@ def search_restaurants(
     query: str | None = None,
     cuisine: str | None = None,
     veg_only: bool = False,
+    min_price: int | None = None,
     max_price: int | None = None,
     min_rating: float | None = None,
     max_eta_min: int | None = None,
@@ -215,6 +219,7 @@ def search_restaurants(
         query=query,
         cuisine=cuisine,
         veg_only=veg_only,
+        min_price=min_price,
         max_price=max_price,
         min_rating=min_rating,
         max_eta_min=max_eta_min,

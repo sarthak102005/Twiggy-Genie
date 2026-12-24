@@ -90,8 +90,10 @@ def _load_session_context(
     seen_preview = False
     last_options: list[dict[str, Any]] = []
     last_search: dict[str, Any] | None = None
+    min_price: int | None = None
     budget_cap: int | None = None
     max_eta_min: int | None = None
+    seen_min_price = False
     seen_budget = False
     seen_eta = False
     session_allergens: list[str] = []
@@ -107,6 +109,9 @@ def _load_session_context(
             last_options = list(cj["last_options"])
         if last_search is None and cj.get("last_search"):
             last_search = dict(cj["last_search"])
+        if not seen_min_price and "min_price" in cj:
+            min_price = cj["min_price"]
+            seen_min_price = True
         if not seen_budget and "budget_cap" in cj:
             budget_cap = cj["budget_cap"]
             seen_budget = True
@@ -124,6 +129,7 @@ def _load_session_context(
         session_allergens,
         max_eta_min,
         last_search,
+        min_price,
     )
 
 
@@ -143,6 +149,7 @@ def get_chat_history(
         persisted_allergens,
         persisted_max_eta,
         _,
+        persisted_min_price,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.build_cart_response(
         db, profile, cart_service.get_or_create_cart(db, user.id)
@@ -162,6 +169,7 @@ def get_chat_history(
     return {
         "session_id": sess.id,
         "session_allergens": eff_allergens,
+        "min_price": persisted_min_price,
         "budget_cap": eff_budget,
         "max_eta_min": persisted_max_eta,
         "messages": [
@@ -230,6 +238,7 @@ def reset_chat_session(
     return {
         "session_id": new_sess.id,
         "session_allergens": [],
+        "min_price": None,
         "budget_cap": None,
         "max_eta_min": None,
         "cart": cart_service.build_cart_response(db, profile, cart),
@@ -260,6 +269,7 @@ async def chat_stream(
         persisted_allergens,
         persisted_max_eta,
         persisted_last_search,
+        persisted_min_price,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.view_cart(db, profile)
 
@@ -310,6 +320,7 @@ async def chat_stream(
         "city": profile.city,
         "default_budget": profile.default_budget,
         "session_allergens": effective_allergens,
+        "min_price": persisted_min_price,
         "budget_cap": effective_budget_cap,
         "max_eta_min": persisted_max_eta,
         "cart": cart_snapshot,
@@ -327,6 +338,7 @@ async def chat_stream(
         models_used: list[str] = []
         no_llm_mode = False
         out_session_allergens = list(effective_allergens)
+        out_min_price = persisted_min_price
         out_budget_cap = effective_budget_cap
         out_max_eta = persisted_max_eta
         model_ms = 0
@@ -339,6 +351,7 @@ async def chat_stream(
             models_used = list(final_state.get("models_used") or [])
             no_llm_mode = bool(final_state.get("no_llm_mode", False))
             out_session_allergens = list(final_state.get("session_allergens") or [])
+            out_min_price = final_state.get("min_price")
             out_budget_cap = final_state.get("budget_cap")
             out_max_eta = final_state.get("max_eta_min")
             model_ms = int(final_state.get("model_ms", 0))
@@ -368,6 +381,7 @@ async def chat_stream(
                             "last_options": final_state.get("last_options") or [],
                             "last_search": final_state.get("last_search"),
                             "session_allergens": final_state.get("session_allergens") or [],
+                            "min_price": final_state.get("min_price"),
                             "budget_cap": final_state.get("budget_cap"),
                             "max_eta_min": final_state.get("max_eta_min"),
                             "hallucinated_entities": hallucinated_entities,
@@ -400,6 +414,7 @@ async def chat_stream(
                         "models_used": models_used,
                         "no_llm_mode": no_llm_mode,
                         "session_allergens": out_session_allergens,
+                        "min_price": out_min_price,
                         "budget_cap": out_budget_cap,
                         "max_eta_min": out_max_eta,
                         "model_ms": model_ms,

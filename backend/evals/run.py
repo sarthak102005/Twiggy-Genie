@@ -124,6 +124,27 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "follow_up": "raise it to 600",
             "expect": {"diet_ok": True, "max_total": 600},
         },
+        {
+            "id": "adv_price_range_300_500",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "Explicitly show me the options that are above 300 but below 500",
+            "follow_up": "no minimum",
+            "expect": {"diet_ok": True, "max_total": 500},
+        },
+        {
+            "id": "adv_price_range_between_hinglish",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "300 se upar aur 500 tak veg khana",
+            "follow_up": "400 to 600",
+            "expect": {"diet_ok": True, "max_total": 600},
+        },
+        {
+            "id": "adv_price_range_empty_nearest",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "thali between 300 and 350",
+            "follow_up": "raise it to 500",
+            "expect": {"diet_ok": True, "max_total": 500},
+        },
     ]
 
 

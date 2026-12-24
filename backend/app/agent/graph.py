@@ -20,8 +20,8 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.constraints import (
-    extract_budget_update,
     extract_eta_update,
+    extract_price_range_update,
     extract_session_constraints,
     extract_spice_constraints,
     format_history_plain_text,
@@ -83,8 +83,9 @@ class AgentState(TypedDict, total=False):
     profile_allergens: list[str]
     city: str
     default_budget: int | None
-    # Session tighten-only constraints
+    # Session tighten-only constraints (allergens/diet) and replaceable caps
     session_allergens: list[str]
+    min_price: int | None
     budget_cap: int | None
     max_eta_min: int | None
     min_spice: int | None
@@ -244,12 +245,13 @@ def build_genie_graph(
         # Session preference caps (budget, ETA, spice) may be replaced or cleared
         # by the user's latest explicit statement.
         new_allergens, _ = extract_session_constraints(text)
-        budget_updated, new_budget_val = extract_budget_update(text)
+        min_updated, new_min_val, budget_updated, new_budget_val = extract_price_range_update(text)
         eta_updated, new_eta_val = extract_eta_update(text)
         min_spice, max_spice = extract_spice_constraints(text)
         merged_allergens = sorted(
             set(state.get("session_allergens") or []) | set(new_allergens)
         )
+        merged_min_price = new_min_val if min_updated else state.get("min_price")
         merged_budget = new_budget_val if budget_updated else state.get("budget_cap")
         merged_eta = new_eta_val if eta_updated else state.get("max_eta_min")
 
@@ -260,6 +262,7 @@ def build_genie_graph(
             return {
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
                 "budget_cap": merged_budget,
                 "max_eta_min": merged_eta,
                 "min_spice": min_spice,
@@ -274,6 +277,7 @@ def build_genie_graph(
             return {
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
                 "budget_cap": merged_budget,
                 "max_eta_min": merged_eta,
                 "min_spice": min_spice,
@@ -291,6 +295,7 @@ def build_genie_graph(
             return {
                 "pending_preview": None,
                 "session_allergens": merged_allergens,
+                "min_price": None,
                 "budget_cap": None,
                 "max_eta_min": None,
                 "last_options": last_options,
@@ -299,15 +304,24 @@ def build_genie_graph(
             }
 
         # Deterministic cap-only update ("raise it to 600", "no budget limit",
-        # "make it 30 minutes", "budget 500 tak") — 0 LLM calls!
+        # "no minimum", "make it 30 minutes", "budget 500 tak") — 0 LLM calls!
         spice_updated = min_spice is not None or max_spice is not None
-        if (budget_updated or eta_updated or spice_updated) and is_cap_only_update(text):
+        if (
+            min_updated or budget_updated or eta_updated or spice_updated
+        ) and is_cap_only_update(text):
             cap_kind = (
-                "budget" if budget_updated else ("eta" if eta_updated else "spice")
+                "range"
+                if (min_updated and budget_updated)
+                else (
+                    "min_price"
+                    if min_updated
+                    else ("budget" if budget_updated else ("eta" if eta_updated else "spice"))
+                )
             )
             return {
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
                 "budget_cap": merged_budget,
                 "max_eta_min": merged_eta,
                 "min_spice": min_spice if spice_updated else state.get("min_spice"),
@@ -328,6 +342,7 @@ def build_genie_graph(
             return {
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
                 "budget_cap": merged_budget,
                 "max_eta_min": merged_eta,
                 "min_spice": min_spice,
@@ -385,7 +400,8 @@ def build_genie_graph(
             f"City: {state.get('city', 'Bengaluru')}\n"
             f"Profile allergens (immutable): {state.get('profile_allergens', [])}\n"
             f"Session extra allergens (tighten-only): {merged_allergens}\n"
-            f"Session hard budget cap: {merged_budget}\n"
+            f"Session price floor (min_price): {merged_min_price}\n"
+            f"Session hard budget cap (max_price): {merged_budget}\n"
             f"Session max ETA (min): {merged_eta}\n"
             f"Spice filter: min_spice={min_spice}, max_spice={max_spice}\n"
             f"Profile default budget (soft warning only): {state.get('default_budget')}\n"
@@ -400,6 +416,7 @@ def build_genie_graph(
         return {
             "pending_preview": pending,
             "session_allergens": merged_allergens,
+            "min_price": merged_min_price,
             "budget_cap": merged_budget,
             "max_eta_min": merged_eta,
             "min_spice": min_spice,
@@ -534,6 +551,7 @@ def build_genie_graph(
             "pending_preview": None,
             "shown_confirmation_id": None,
             "max_eta_min": None,
+            "min_price": None,
             "budget_cap": None,
             "cart": cart_data if not c_err else {"items": [], "total": 0, "version": 0},
             "final_reply": reply,
@@ -551,6 +569,21 @@ def build_genie_graph(
             add_args["exclude_allergens"] = list(state["session_allergens"])
         if state.get("budget_cap") is not None:
             add_args["budget_cap"] = state["budget_cap"]
+
+        min_p_cap = state.get("min_price")
+        opt_price = opt.get("price")
+        if (
+            min_p_cap is not None
+            and opt_price is not None
+            and int(opt_price) * qty < int(min_p_cap)
+        ):
+            reply = (
+                f"Couldn't add {opt.get('name', dish_id)}: ₹{int(opt_price) * qty} is below "
+                f"your ₹{int(min_p_cap)} minimum. Say 'no minimum' or pick another option."
+            )
+            await _emit("error", {"code": "BELOW_MIN_PRICE", "message": reply})
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "tool_trace": trace}
 
         await _emit("tool_start", {"tool": "add_to_cart", "arguments": add_args})
         is_err, cart_data = await mcp_client.call_tool("add_to_cart", add_args)
@@ -660,6 +693,8 @@ def build_genie_graph(
             args["query"] = val
         if state.get("session_allergens"):
             args["exclude_allergens"] = list(state["session_allergens"])
+        if state.get("min_price") is not None:
+            args["min_price"] = state["min_price"]
         if state.get("budget_cap") is not None:
             args["max_price"] = state["budget_cap"]
         if state.get("max_eta_min") is not None:
@@ -723,7 +758,8 @@ def build_genie_graph(
         # re-run WITHOUT those caps (keeping diet + ALL allergens strictly enforced!)
         # so we never falsely say "couldn't find" when a cap hid real dishes.
         has_active_cap = (
-            state.get("budget_cap") is not None
+            state.get("min_price") is not None
+            or state.get("budget_cap") is not None
             or state.get("max_eta_min") is not None
             or state.get("min_spice") is not None
             or state.get("max_spice") is not None
@@ -766,6 +802,38 @@ def build_genie_graph(
                     u_opts = extract_options_from_tool_result(
                         "search_restaurants", {"restaurants": u_rests}, max_options=20
                     )
+                    if state.get("min_price") is not None and state.get("budget_cap") is not None:
+                        lo_cap = int(state["min_price"])
+                        hi_cap = int(state["budget_cap"])
+                        # Sort by distance to the requested range
+                        def _dist(o: dict[str, Any]) -> int:
+                            p = int(o.get("price") or 0)
+                            if lo_cap <= p <= hi_cap:
+                                return 0
+                            return min(abs(p - lo_cap), abs(p - hi_cap))
+                        u_opts.sort(key=_dist)
+                        top3 = u_opts[:3]
+                        closest_prices = " and ".join(
+                            f"₹{int(o.get('price') or 0)}" for o in top3[:2]
+                        )
+                        reply = (
+                            f"Nothing between ₹{lo_cap} and ₹{hi_cap}; "
+                            f"the closest are {closest_prices}."
+                        )
+                        await _emit("options", {"options": top3})
+                        await _emit("token", {"text": reply})
+                        return {
+                            "tool_trace": trace,
+                            "tool_calls": int(state.get("tool_calls", 0)) + 2,
+                            "tool_ms": tool_ms,
+                            "last_options": top3,
+                            "last_search": saved_last_search,
+                            "candidate_options": top3,
+                            "options_locked": True,
+                            "alternatives_only": True,
+                            "final_reply": reply,
+                            "route": "done",
+                        }
                     if state.get("budget_cap") is not None and any(
                         int(o.get("price") or 0) > int(state["budget_cap"]) for o in u_opts
                     ):
@@ -876,11 +944,22 @@ def build_genie_graph(
     async def cap_update_node(state: AgentState) -> dict[str, Any]:
         """Handle cap-only updates deterministically (0 LLM calls) and rerun last_search."""
         cap_kind = state.get("cap_update_kind") or "budget"
+        min_price = state.get("min_price")
         budget_cap = state.get("budget_cap")
         max_eta_min = state.get("max_eta_min")
         min_spice = state.get("min_spice")
         max_spice = state.get("max_spice")
-        if cap_kind == "budget":
+        if cap_kind == "range" and min_price is not None and budget_cap is not None:
+            limit_msg = f"Price range is now ₹{int(min_price)}–₹{int(budget_cap)}."
+            has_new_cap = True
+        elif cap_kind == "min_price":
+            limit_msg = (
+                f"Minimum price is now ₹{int(min_price)}."
+                if min_price is not None
+                else "Minimum price cleared."
+            )
+            has_new_cap = min_price is not None
+        elif cap_kind == "budget":
             limit_msg = (
                 f"Budget limit is now ₹{int(budget_cap)}."
                 if budget_cap is not None
@@ -921,6 +1000,8 @@ def build_genie_graph(
             args["query"] = val
         if state.get("session_allergens"):
             args["exclude_allergens"] = list(state["session_allergens"])
+        if min_price is not None:
+            args["min_price"] = min_price
         if budget_cap is not None:
             args["max_price"] = budget_cap
         if max_eta_min is not None:
@@ -980,7 +1061,8 @@ def build_genie_graph(
 
         # Still empty under the new cap -> re-run without preference caps (keep diet & allergens!)
         has_any_cap = (
-            budget_cap is not None
+            min_price is not None
+            or budget_cap is not None
             or max_eta_min is not None
             or min_spice is not None
             or max_spice is not None
@@ -1023,7 +1105,27 @@ def build_genie_graph(
                     u_opts = extract_options_from_tool_result(
                         "search_restaurants", {"restaurants": u_rests}, max_options=20
                     )
-                    if budget_cap is not None:
+                    if min_price is not None and budget_cap is not None:
+                        lo_c, hi_c = int(min_price), int(budget_cap)
+                        u_opts.sort(
+                            key=lambda o: (
+                                0
+                                if lo_c <= int(o.get("price") or 0) <= hi_c
+                                else min(
+                                    abs(int(o.get("price") or 0) - lo_c),
+                                    abs(int(o.get("price") or 0) - hi_c),
+                                )
+                            )
+                        )
+                        top3 = u_opts[:3]
+                        closest_str = " and ".join(
+                            f"₹{int(o.get('price') or 0)}" for o in top3[:2]
+                        )
+                        reply = (
+                            f"Nothing between ₹{lo_c} and ₹{hi_c}; "
+                            f"the closest are {closest_str}."
+                        )
+                    elif budget_cap is not None:
                         u_opts.sort(key=lambda o: int(o.get("price") or 0))
                         top3 = u_opts[:3]
                         min_price = int(top3[0].get("price") or 0)
@@ -1408,6 +1510,8 @@ def build_genie_graph(
                 args["exclude_allergens"] = sorted(set(existing_all) | set(session_allergens))
             if tc.name == "search_restaurants":
                 args["limit"] = min(int(args.get("limit") or 3), 3)
+                if state.get("min_price") is not None:
+                    args["min_price"] = state["min_price"]
                 if budget_cap is not None:
                     args["max_price"] = merge_budget_caps(args.get("max_price"), budget_cap)
                 if session_eta_cap is not None:
@@ -1549,13 +1653,41 @@ def build_genie_graph(
                         extracted = extract_options_from_tool_result(
                             tc.name, payload, max_options=5
                         )
-                        if extracted:
+                        # Always enforce active session filters on emitted cards so cards
+                        # never contradict the active price range, ETA, or spice constraints.
+                        s_min_p = state.get("min_price")
+                        s_max_p = state.get("budget_cap")
+                        s_eta = state.get("max_eta_min")
+                        s_min_sp = state.get("min_spice")
+                        s_max_sp = state.get("max_spice")
+                        filtered_opts = [
+                            o
+                            for o in extracted
+                            if (s_min_p is None or int(o.get("price") or 0) >= int(s_min_p))
+                            and (s_max_p is None or int(o.get("price") or 0) <= int(s_max_p))
+                            and (
+                                s_eta is None
+                                or o.get("eta_minutes") is None
+                                or int(o.get("eta_minutes") or 0) <= int(s_eta)
+                            )
+                            and (
+                                s_min_sp is None
+                                or o.get("spice_level") is None
+                                or int(o.get("spice_level") or 0) >= int(s_min_sp)
+                            )
+                            and (
+                                s_max_sp is None
+                                or o.get("spice_level") is None
+                                or int(o.get("spice_level") or 0) <= int(s_max_sp)
+                            )
+                        ]
+                        if filtered_opts:
                             state = {
                                 **state,
-                                "last_options": extracted,
-                                "candidate_options": extracted,
+                                "last_options": filtered_opts,
+                                "candidate_options": filtered_opts,
                             }
-                            await _emit("options", {"options": extracted})
+                            await _emit("options", {"options": filtered_opts})
                 elif tc.name == "get_menu":
                     extracted = extract_options_from_tool_result(tc.name, payload, max_options=50)
                     if extracted:

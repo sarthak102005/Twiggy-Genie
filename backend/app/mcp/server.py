@@ -96,7 +96,8 @@ mcp_server = MCPServer(
     name="search_restaurants",
     description=(
         "Search restaurants in the authenticated user's city with up to 3 safe matching dishes, "
-        "ETA, and open status. Diet and allergens are enforced automatically from the user's "
+        "ETA, and open status. Supports optional min_price (0..10000) and max_price (1..10000) "
+        "dish-price bounds. Diet and allergens are enforced automatically from the user's "
         "profile (do not pass 'Jain' or 'veg' as cuisine). Unknown non-diet cuisines return an "
         "empty restaurants list with a notes field listing the 8 valid cuisines: Biryani, "
         "Chinese, Desserts, Healthy, North Indian, Seafood, South Indian, Street Food."
@@ -108,6 +109,7 @@ def tool_search_restaurants(
     query: str | None = None,
     cuisine: str | None = None,
     veg_only: bool = False,
+    min_price: Annotated[int | None, Field(ge=0, le=10000)] = None,
     max_price: Annotated[int | None, Field(ge=1, le=10000)] = None,
     min_rating: Annotated[float | None, Field(ge=0.0, le=5.0)] = None,
     max_eta_min: Annotated[int | None, Field(ge=1, le=180)] = None,
@@ -126,6 +128,7 @@ def tool_search_restaurants(
                 query=query,
                 cuisine=cuisine,
                 veg_only=veg_only,
+                min_price=min_price,
                 max_price=max_price,
                 min_rating=min_rating,
                 max_eta_min=max_eta_min,

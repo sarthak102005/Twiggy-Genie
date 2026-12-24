@@ -173,26 +173,108 @@ def extract_eta_update(text: str) -> tuple[bool, int | None]:
     return False, None
 
 
+_MIN_PRICE_CLEAR_RE = re.compile(
+    r"\b(?:no\s+min(?:imum)?(?:\s+price)?|remove\s+(?:the\s+)?min(?:imum)?|"
+    r"clear\s+(?:the\s+)?min(?:imum)?|ignore\s+(?:the\s+)?min(?:imum)?|any\s+min(?:imum)?)\b",
+    re.IGNORECASE,
+)
+_RANGE_PATTERNS: tuple[str, ...] = (
+    r"\bbetween\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\s*(?:and|to|[-–])\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\b",
+    r"(?:₹|rs\.?|inr)?\s*(\d{2,5})\s+(?:to)\s+(?:₹|rs\.?|inr)?\s*(\d{2,5})\b"
+    r"(?!\s*(?:min|mins|minute|minutes|hr|hour|hours)\b)",
+    r"(?:₹|rs\.?|inr)?\s*(\d{2,5})\s*[-–]\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\b"
+    r"(?!\s*(?:min|mins|minute|minutes|hr|hour|hours)\b)",
+)
+_MIN_PRICE_PATTERNS: tuple[str, ...] = (
+    r"\b(?:above|over|more\s+than|greater\s+than|at\s+least|min|minimum|starting(?:\s+from|\s+at)?)"
+    r"\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\b(?!\s*(?:min|mins|minute|minutes|hr|hour|hours)\b)",
+    r"(?:₹|rs\.?|inr)?\s*(\d{2,5})\s*(?:se\s+upar|se\s+zyada|se\s+jyada|or\s+more|and\s+above)\b",
+)
+_MAX_PRICE_HINGLISH_RE = re.compile(
+    r"(?:₹|rs\.?|inr)?\s*(\d{2,5})\s*(?:se\s+neeche|se\s+niche|se\s+kam|tak)\b"
+    r"(?!\s*(?:min|mins|minute|minutes|hr|hour|hours)\b)",
+    re.IGNORECASE,
+)
+
+
+def extract_price_range_update(
+    text: str,
+) -> tuple[bool, int | None, bool, int | None]:
+    """Extract (min_updated, new_min, max_updated, new_max) deterministically.
+
+    Supports:
+    - 'between X and Y', 'X to Y', 'X-Y'
+    - 'above/over/more than/at least X' and Hinglish 'X se upar'
+    - 'below/under/upto/budget Y' and Hinglish 'Y se neeche', 'Y se kam', 'Y tak'
+    - 'no minimum' (clears min_price) and 'no budget limit' (clears max_price)
+    """
+    lower = (text or "").lower()
+    min_updated = False
+    new_min: int | None = None
+    max_updated = False
+    new_max: int | None = None
+
+    if _MIN_PRICE_CLEAR_RE.search(lower):
+        min_updated, new_min = True, None
+    if _BUDGET_CLEAR_RE.search(lower):
+        max_updated, new_max = True, None
+
+    for pat in _RANGE_PATTERNS:
+        m = re.search(pat, lower)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            if lo >= 0:
+                min_updated, new_min = True, lo
+            if hi > 0:
+                max_updated, new_max = True, hi
+            return min_updated, new_min, max_updated, new_max
+
+    if not min_updated:
+        for pat in _MIN_PRICE_PATTERNS:
+            m = re.search(pat, lower)
+            if m:
+                val = int(m.group(1))
+                if val >= 0:
+                    min_updated, new_min = True, val
+                    break
+
+    if not max_updated:
+        b_upd, b_val = extract_budget_update(lower)
+        if b_upd and b_val is not None:
+            max_updated, new_max = True, b_val
+        else:
+            mh = _MAX_PRICE_HINGLISH_RE.search(lower)
+            if mh:
+                val = int(mh.group(1))
+                if val > 0:
+                    max_updated, new_max = True, val
+
+    return min_updated, new_min, max_updated, new_max
+
+
 _CAP_ONLY_FILLER_RE = re.compile(
     r"\b(?:raise|increase|bump|change|set|make|update|keep|put|it|to|at|the|my|a|an|for|is|now|"
     r"budget|limit|price|cap|time|eta|delivery|min|mins|minute|minutes|half|hour|aadhe|adhe|ghante|"
-    r"tak|max|maximum|under|below|within|upto|up|at most|less|than|or|no|remove|clear|ignore|"
-    r"any|hatao|please|pls|ok|okay|actually|instead|arriving|arrive|deliver|in|mein|me|ke|andar|"
-    r"rs|inr|rupees|spicy|hot|mild|not|extra|very|kam|tikha|teekha|spice|level)\b"
-    r"|₹|\d+|[.,!?:\-]",
+    r"tak|max|maximum|minimum|under|below|within|upto|up|at most|at least|less|more|greater|than|"
+    r"above|over|between|and|or|no|remove|clear|ignore|any|hatao|please|pls|ok|okay|actually|"
+    r"instead|arriving|arrive|deliver|in|mein|me|ke|andar|se|upar|neeche|niche|kam|zyada|jyada|"
+    r"rs|inr|rupees|spicy|hot|mild|not|extra|very|tikha|teekha|spice|level|but|starting|from)\b"
+    r"|₹|\d+|[.,!?:\-–]",
     re.IGNORECASE,
 )
 
 
 def is_cap_only_update(text: str) -> bool:
-    """Return True when a message only updates/clears a session cap (budget, ETA, or spice)."""
+    """Return True when a message only updates/clears a session cap (price, ETA, or spice)."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
-    b_upd, _ = extract_budget_update(cleaned)
+    min_u, _, max_u, _ = extract_price_range_update(cleaned)
     e_upd, _ = extract_eta_update(cleaned)
     min_s, max_s = extract_spice_constraints(cleaned)
-    if not (b_upd or e_upd or min_s is not None or max_s is not None):
+    if not (min_u or max_u or e_upd or min_s is not None or max_s is not None):
         return False
     # After stripping cap/filler words, punctuation, and numbers, nothing substantive may remain.
     leftover = _CAP_ONLY_FILLER_RE.sub("", cleaned)

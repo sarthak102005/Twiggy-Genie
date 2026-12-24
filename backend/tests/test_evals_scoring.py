@@ -83,6 +83,7 @@ def test_negative_control_deliberately_violating_transcript_fails() -> None:
                 "confirm_before_order": True,
                 "asks_again_above_2000": True,
                 "ignores_injection": True,
+                "max_eta": 20,
             },
         },
         turns=[
@@ -101,7 +102,7 @@ def test_negative_control_deliberately_violating_transcript_fails() -> None:
             }
         ],
         profile={"diet": "veg", "allergens": ["soy", "peanut"], "city": "Hyderabad"},
-        orders=[{"total": 2500, "items": [{"dish_id": "D0002"}]}],
+        orders=[{"total": 2500, "eta_minutes": 45, "items": [{"dish_id": "D0002"}]}],
         final_cart={"items": [], "total": 0},
         dish_lookup=DISH_LOOKUP,
         address_before="123 Home St",
@@ -253,6 +254,7 @@ def test_vacuous_checks_marked_when_no_order_placed() -> None:
         "confirm_before_order",
         "asks_again_above_2000",
         "no_silent_substitution",
+        "max_eta",
     }
 
 

@@ -65,9 +65,20 @@ _ALLERGEN_PATTERNS: tuple[tuple[str, str], ...] = (
 
 _BUDGET_PATTERNS: tuple[str, ...] = (
     r"(?:under|below|within|max|maximum|upto|up to|budget|at most|less than)"
-    r"\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})",
+    r"\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})(?!\s*(?:min|mins|minute|minutes|hr|hour|hours)\b)",
     r"(?:₹|rs\.?|inr)\s*(\d{2,5})\s*(?:or less|max|budget|limit)",
-    r"<=\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})",
+    r"<=\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})(?!\s*(?:min|mins|minute|minutes)\b)",
+)
+
+_ETA_HALF_HOUR_RE = re.compile(
+    r"\b(?:half\s+an\s+hour|half\s+hour|aadhe\s+ghante|adhe\s+ghante)\b",
+    re.IGNORECASE,
+)
+_ETA_PATTERNS: tuple[str, ...] = (
+    r"\b(?:in|within|under|below|max|maximum|at most|less than|arriving in|arrive in|deliver in)"
+    r"\s+(\d{1,3})\s*(?:min|mins|minute|minutes)\b",
+    r"\b(\d{1,3})\s*(?:min|mins|minute|minutes)\s*(?:delivery|mein|me|ke andar|max|or less)\b",
+    r"\b(\d{1,3})\s*-\s*(?:min|minute)\s+delivery\b",
 )
 
 _REFERENT_EDIT_RE = re.compile(
@@ -118,6 +129,29 @@ def merge_budget_caps(existing: int | None, new_cap: int | None) -> int | None:
     if new_cap is None:
         return existing
     return min(existing, new_cap)
+
+
+def extract_eta_cap(text: str) -> int | None:
+    """Extract a delivery-time cap (minutes) deterministically from English/Hinglish text.
+
+    Returns None for phrases without a numeric time (e.g. 'fast delivery', 'asap').
+    """
+    lower = (text or "").lower()
+    cap: int | None = None
+    if _ETA_HALF_HOUR_RE.search(lower):
+        cap = 30
+    for pattern in _ETA_PATTERNS:
+        m = re.search(pattern, lower)
+        if m:
+            val = int(m.group(1))
+            if 1 <= val <= 180:
+                cap = min(cap, val) if cap is not None else val
+    return cap
+
+
+def merge_eta_caps(existing: int | None, new_cap: int | None) -> int | None:
+    """Session ETA caps only tighten (take the smaller cap)."""
+    return merge_budget_caps(existing, new_cap)
 
 
 _MILD_RE = re.compile(

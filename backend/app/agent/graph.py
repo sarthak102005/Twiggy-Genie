@@ -20,11 +20,13 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.constraints import (
+    extract_eta_cap,
     extract_session_constraints,
     extract_spice_constraints,
     format_history_plain_text,
     is_strict_affirmative,
     merge_budget_caps,
+    merge_eta_caps,
     needs_clarification,
     trim_tool_result,
 )
@@ -82,6 +84,7 @@ class AgentState(TypedDict, total=False):
     # Session tighten-only constraints
     session_allergens: list[str]
     budget_cap: int | None
+    max_eta_min: int | None
     min_spice: int | None
     max_spice: int | None
     # Grounding tracking (for eval metrics)
@@ -235,11 +238,13 @@ def build_genie_graph(
 
         # Tighten-only constraint extraction from user text
         new_allergens, new_budget = extract_session_constraints(text)
+        new_eta = extract_eta_cap(text)
         min_spice, max_spice = extract_spice_constraints(text)
         merged_allergens = sorted(
             set(state.get("session_allergens") or []) | set(new_allergens)
         )
         merged_budget = merge_budget_caps(state.get("budget_cap"), new_budget)
+        merged_eta = merge_eta_caps(state.get("max_eta_min"), new_eta)
 
         # Deterministic option pick resolution (ordinal, dish_id, or exact name) — 0 LLM calls!
         last_options = list(state.get("last_options") or [])
@@ -249,6 +254,7 @@ def build_genie_graph(
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
                 "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
                 "min_spice": min_spice,
                 "max_spice": max_spice,
                 "last_options": last_options,
@@ -262,6 +268,7 @@ def build_genie_graph(
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
                 "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
                 "min_spice": min_spice,
                 "max_spice": max_spice,
                 "last_options": last_options,
@@ -278,6 +285,7 @@ def build_genie_graph(
                 "pending_preview": None,
                 "session_allergens": merged_allergens,
                 "budget_cap": None,
+                "max_eta_min": None,
                 "last_options": last_options,
                 "hallucinated_entities": 0,
                 "route": "clear_cart",
@@ -291,6 +299,7 @@ def build_genie_graph(
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
                 "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
                 "min_spice": min_spice,
                 "max_spice": max_spice,
                 "last_options": last_options,
@@ -347,6 +356,7 @@ def build_genie_graph(
             f"Profile allergens (immutable): {state.get('profile_allergens', [])}\n"
             f"Session extra allergens (tighten-only): {merged_allergens}\n"
             f"Session hard budget cap: {merged_budget}\n"
+            f"Session max ETA (min): {merged_eta}\n"
             f"Spice filter: min_spice={min_spice}, max_spice={max_spice}\n"
             f"Profile default budget (soft warning only): {state.get('default_budget')}\n"
             f"{_cart_summary(cart)}\n"
@@ -361,6 +371,7 @@ def build_genie_graph(
             "pending_preview": pending,
             "session_allergens": merged_allergens,
             "budget_cap": merged_budget,
+            "max_eta_min": merged_eta,
             "min_spice": min_spice,
             "max_spice": max_spice,
             "last_options": last_options,
@@ -492,6 +503,8 @@ def build_genie_graph(
         return {
             "pending_preview": None,
             "shown_confirmation_id": None,
+            "max_eta_min": None,
+            "budget_cap": None,
             "cart": cart_data if not c_err else {"items": [], "total": 0, "version": 0},
             "final_reply": reply,
             "tool_trace": trace,
@@ -542,6 +555,23 @@ def build_genie_graph(
             await _emit("error", {"code": p_code, "message": p_friendly})
             await _emit("token", {"text": reply})
             return {"cart": cart_data, "final_reply": reply, "tool_trace": trace}
+
+        eta_cap = state.get("max_eta_min")
+        prev_eta = preview_data.get("eta_minutes")
+        if eta_cap is not None and prev_eta is not None and int(prev_eta) > int(eta_cap):
+            reply = (
+                f"This one takes about {int(prev_eta)} minutes, longer than your "
+                f"{int(eta_cap)}-minute limit. Would you like to keep it anyway, "
+                "or pick a faster option?"
+            )
+            await _emit("token", {"text": reply})
+            return {
+                "cart": cart_data,
+                "pending_preview": None,
+                "shown_confirmation_id": None,
+                "final_reply": reply,
+                "tool_trace": trace,
+            }
 
         await _emit("preview", preview_data)
         reply = (
@@ -602,6 +632,8 @@ def build_genie_graph(
             args["exclude_allergens"] = list(state["session_allergens"])
         if state.get("budget_cap") is not None:
             args["max_price"] = state["budget_cap"]
+        if state.get("max_eta_min") is not None:
+            args["max_eta_min"] = state["max_eta_min"]
         if state.get("min_spice") is not None:
             args["min_spice"] = state["min_spice"]
         if state.get("max_spice") is not None:
@@ -1003,7 +1035,8 @@ def build_genie_graph(
                 )
                 continue
 
-            # Always pass tighten-only session constraints & deterministic spice filters
+            # Always pass tighten-only session constraints & deterministic spice/ETA filters
+            session_eta_cap = state.get("max_eta_min")
             args = dict(tc.arguments)
             if tc.name in {"search_restaurants", "get_menu", "add_to_cart"} and session_allergens:
                 existing_all = args.get("exclude_allergens") or []
@@ -1012,6 +1045,8 @@ def build_genie_graph(
                 args["limit"] = min(int(args.get("limit") or 3), 3)
                 if budget_cap is not None:
                     args["max_price"] = merge_budget_caps(args.get("max_price"), budget_cap)
+                if session_eta_cap is not None:
+                    args["max_eta_min"] = merge_eta_caps(args.get("max_eta_min"), session_eta_cap)
                 if state.get("min_spice") is not None and args.get("min_spice") is None:
                     args["min_spice"] = state["min_spice"]
                 if state.get("max_spice") is not None and args.get("max_spice") is None:
@@ -1170,8 +1205,29 @@ def build_genie_graph(
                     cart = payload
                     await _emit("cart", payload)
                 elif tc.name == "preview_order":
-                    pending_preview = payload
-                    await _emit("preview", payload)
+                    prev_eta = payload.get("eta_minutes")
+                    if (
+                        session_eta_cap is not None
+                        and prev_eta is not None
+                        and int(prev_eta) > int(session_eta_cap)
+                    ):
+                        # Do NOT emit preview or store pending_preview when ETA exceeds cap
+                        eta_err = {
+                            "code": "OVER_ETA_CAP",
+                            "message": (
+                                f"This one takes about {int(prev_eta)} minutes, longer than your "
+                                f"{int(session_eta_cap)}-minute limit."
+                            ),
+                            "hint": (
+                                "Tell the user honestly and offer faster options or ask "
+                                "whether they want to keep this one."
+                            ),
+                        }
+                        await _emit("error", {"tool": tc.name, **eta_err})
+                        payload = eta_err
+                    else:
+                        pending_preview = payload
+                        await _emit("preview", payload)
 
             msgs.append(
                 {

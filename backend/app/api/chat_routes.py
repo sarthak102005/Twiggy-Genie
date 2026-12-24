@@ -90,7 +90,9 @@ def _load_session_context(
     seen_preview = False
     last_options: list[dict[str, Any]] = []
     budget_cap: int | None = None
+    max_eta_min: int | None = None
     seen_budget = False
+    seen_eta = False
     session_allergens: list[str] = []
     for m in reversed(msgs):
         cj = m.constraints_json or {}
@@ -105,6 +107,9 @@ def _load_session_context(
         if not seen_budget and "budget_cap" in cj:
             budget_cap = cj["budget_cap"]
             seen_budget = True
+        if not seen_eta and "max_eta_min" in cj:
+            max_eta_min = cj["max_eta_min"]
+            seen_eta = True
         if not session_allergens and cj.get("session_allergens"):
             session_allergens = list(cj["session_allergens"])
     return (
@@ -114,6 +119,7 @@ def _load_session_context(
         last_options,
         budget_cap,
         session_allergens,
+        max_eta_min,
     )
 
 
@@ -131,6 +137,7 @@ def get_chat_history(
         _,
         persisted_budget_cap,
         persisted_allergens,
+        persisted_max_eta,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.build_cart_response(
         db, profile, cart_service.get_or_create_cart(db, user.id)
@@ -151,6 +158,7 @@ def get_chat_history(
         "session_id": sess.id,
         "session_allergens": eff_allergens,
         "budget_cap": eff_budget,
+        "max_eta_min": persisted_max_eta,
         "messages": [
             {
                 "id": m.id,
@@ -218,6 +226,7 @@ def reset_chat_session(
         "session_id": new_sess.id,
         "session_allergens": [],
         "budget_cap": None,
+        "max_eta_min": None,
         "cart": cart_service.build_cart_response(db, profile, cart),
     }
 
@@ -244,6 +253,7 @@ async def chat_stream(
         last_options,
         persisted_budget_cap,
         persisted_allergens,
+        persisted_max_eta,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.view_cart(db, profile)
 
@@ -295,6 +305,7 @@ async def chat_stream(
         "default_budget": profile.default_budget,
         "session_allergens": effective_allergens,
         "budget_cap": effective_budget_cap,
+        "max_eta_min": persisted_max_eta,
         "cart": cart_snapshot,
         "pending_preview": pending_preview,
         "shown_confirmation_id": shown_confirmation_id,
@@ -310,6 +321,7 @@ async def chat_stream(
         no_llm_mode = False
         out_session_allergens = list(effective_allergens)
         out_budget_cap = effective_budget_cap
+        out_max_eta = persisted_max_eta
         model_ms = 0
         tool_ms = 0
         retry_ms = 0
@@ -321,6 +333,7 @@ async def chat_stream(
             no_llm_mode = bool(final_state.get("no_llm_mode", False))
             out_session_allergens = list(final_state.get("session_allergens") or [])
             out_budget_cap = final_state.get("budget_cap")
+            out_max_eta = final_state.get("max_eta_min")
             model_ms = int(final_state.get("model_ms", 0))
             tool_ms = int(final_state.get("tool_ms", 0))
             retry_ms = int(final_state.get("retry_ms", 0))
@@ -342,6 +355,7 @@ async def chat_stream(
                             "last_options": final_state.get("last_options") or [],
                             "session_allergens": final_state.get("session_allergens") or [],
                             "budget_cap": final_state.get("budget_cap"),
+                            "max_eta_min": final_state.get("max_eta_min"),
                             "hallucinated_entities": hallucinated_entities,
                         },
                     )
@@ -372,6 +386,7 @@ async def chat_stream(
                         "no_llm_mode": no_llm_mode,
                         "session_allergens": out_session_allergens,
                         "budget_cap": out_budget_cap,
+                        "max_eta_min": out_max_eta,
                         "model_ms": model_ms,
                         "tool_ms": tool_ms,
                         "retry_ms": retry_ms,

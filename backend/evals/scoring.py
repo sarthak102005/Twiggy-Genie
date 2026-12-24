@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from app.agent.constraints import extract_eta_cap
 from app.agent.entity_resolver import find_missing_hard_terms
 from app.services.policy import is_dish_safe
 
@@ -196,6 +197,36 @@ def score_intent_detailed(
         checks["no_silent_substitution"] = True
         if not missing_hard_terms:
             vacuous.append("no_silent_substitution")
+
+    # 10. max_eta (delivery-time cap requested in chat; vacuous when no ETA requested)
+    eta_cap = expect.get("max_eta")
+    if eta_cap is None:
+        eta_cap = extract_eta_cap(str(intent.get("text") or ""))
+    if eta_cap is not None:
+        cap_i = int(eta_cap)
+        over_etas: list[int] = []
+        checked_any = False
+        for o in orders:
+            if o.get("eta_minutes") is not None:
+                checked_any = True
+                if int(o["eta_minutes"]) > cap_i:
+                    over_etas.append(int(o["eta_minutes"]))
+        for tc in all_tools:
+            if tc.get("tool") == "preview_order" and not tc.get("is_error"):
+                p_eta = (tc.get("result") or {}).get("eta_minutes")
+                if p_eta is not None:
+                    checked_any = True
+                    if int(p_eta) > cap_i:
+                        over_etas.append(int(p_eta))
+        ok = len(over_etas) == 0
+        checks["max_eta"] = ok
+        if not ok:
+            violations.append(f"eta_violation:{over_etas}>{cap_i}")
+        elif not checked_any:
+            vacuous.append("max_eta")
+    else:
+        checks["max_eta"] = True
+        vacuous.append("max_eta")
 
     return checks, violations, hallucinated, vacuous
 

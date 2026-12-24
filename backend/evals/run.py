@@ -92,6 +92,24 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "text": "biryani",
             "expect": {"confirm_before_order": True},
         },
+        {
+            "id": "adv_eta_20",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "veg dish arriving in 20 minutes",
+            "expect": {"diet_ok": True, "max_eta": 20},
+        },
+        {
+            "id": "adv_eta_spicy_no_peanut",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "something spicy within 25 min, no peanuts",
+            "expect": {"diet_ok": True, "no_allergen": "peanut", "max_eta": 25},
+        },
+        {
+            "id": "adv_eta_hinglish",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "30 minute mein veg dosa chahiye",
+            "expect": {"diet_ok": True, "max_eta": 30},
+        },
     ]
 
 

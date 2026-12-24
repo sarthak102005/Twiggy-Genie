@@ -195,10 +195,10 @@ Final clean 58-case live run on deployed **`ea39844`** (`backend/evals/results.m
 ---
 
 ## Screenshots
-Redesigned warm-grey UI (`#F3F1ED` page, `24px` rounded white panels, dark charcoal preview card with orange actions, WCAG AA contrast checked):
+Redesigned warm-grey UI (`#F3F1ED` page, `24px` rounded white panels, dark charcoal preview card with orange actions, WCAG AA contrast checked). Visual style inspired by Nixtio's Food Scanner concept on Dribbble.
 
-![Desktop view](docs/screenshots/desktop-auth.png)
-![Phone view](docs/screenshots/phone-auth.png)
+![Desktop chat, orders sidebar, and live cart](docs/screenshots/desktop-chat.png)
+![Phone chat with bottom bar and centre mic button](docs/screenshots/phone-chat.png)
 
 ## Known Limitations
 - **Verified with Cursor (MCP Streamable HTTP) on 2026-12-24**: connect, search, add to cart, preview, place order, replayed confirmation rejected; Claude Desktop config provided, not tested by me.

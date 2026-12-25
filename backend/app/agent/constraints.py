@@ -352,9 +352,15 @@ _MILDLY_SPICY_RE = re.compile(
     re.IGNORECASE,
 )
 _REL_SAME_SPICE_RE = re.compile(
-    r"\b(?:same\s+spice(?:\s+level)?|same\s+level|as\s+spicy|utna\s+hi\s+teekha|utna\s+hi\s+tikha)\b",
+    r"\b(?:same\s+spice(?:\s+level)?|same\s+level(?:\s+(?:pe|pay))?|isi\s+level(?:\s+(?:pe|pay))?|"
+    r"as\s+spicy|utna\s+hi\s+teekha|utna\s+hi\s+tikha)\b",
     re.IGNORECASE,
 )
+
+
+def clamp_spice(val: int) -> int:
+    """Clamp spice level strictly to the catalog range 0..5."""
+    return max(0, min(5, int(val)))
 _REL_MORE_SPICE_RE = re.compile(
     r"\b(?:more\s+spicy|spicier|hotter|thoda\s+aur\s+teekha|aur\s+teekha|aur\s+tikha|"
     r"thoda\s+aur\s+tikha)\b",

@@ -215,6 +215,32 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "text": "veg dish except paneer",
             "expect": {"diet_ok": True},
         },
+        {
+            "id": "adv_negation_apart_from_dosa",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "Options apart from dosa?",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_rel_spice_isi_level_pay",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "mildly spicy dish",
+            "follow_up": "isi level pay north indian options bataao",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_rel_spice_repeated_more",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "mildly spicy dish",
+            "follow_up": "more spicy",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_spice_filter_hides_closest",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "north indian at spice 5",
+            "expect": {"diet_ok": True},
+        },
     ]
 
 

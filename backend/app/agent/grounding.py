@@ -94,6 +94,7 @@ class AllowedFacts:
     cuisines: set[str] = field(default_factory=set)
     prices: set[int] = field(default_factory=set)
     etas: set[int] = field(default_factory=set)
+    dish_spices: dict[str, int] = field(default_factory=dict)
     has_any_results: bool = False
     search_ran: bool = False
     raw_restaurants: list[dict[str, Any]] = field(default_factory=list)
@@ -132,7 +133,10 @@ def collect_allowed_facts(
     def _add_dish(d: dict[str, Any]) -> None:
         name = d.get("name")
         if name:
-            facts.dishes.add(_norm(str(name)))
+            norm_n = _norm(str(name))
+            facts.dishes.add(norm_n)
+            if d.get("spice_level") is not None:
+                facts.dish_spices[norm_n] = int(d["spice_level"])
         for pk in ("price", "unit_price", "line_total"):
             if d.get(pk) is not None:
                 facts.prices.add(int(d[pk]))
@@ -312,6 +316,35 @@ def validate_reply_grounding(
             if cat not in shown_text:
                 violations.append(f"ungrounded_category:{cat}")
 
+    # 6. Spice-adjective grounding: "spicy/hot" requires spice >= 3,
+    # "mild" requires <= 1, "medium" / "medium spicy" requires 2..3.
+    if facts.dish_spices:
+        for clause in re.split(r"[.!?\n;]+", reply):
+            cl_low = clause.lower()
+            if not cl_low.strip():
+                continue
+            matched_dishes = [
+                (dname, sl) for dname, sl in facts.dish_spices.items() if dname in cl_low
+            ]
+            if not matched_dishes:
+                continue
+            # Check explicit spice qualifiers in this clause
+            is_med = bool(
+                re.search(r"\b(?:medium(?:\s+spicy)?|mildly\s+spicy|slightly\s+spicy)\b", cl_low)
+            )
+            is_neg_spicy = bool(
+                re.search(r"\b(?:not|less|no|mildly|slightly|medium)\s+spicy\b", cl_low)
+            )
+            has_spicy = bool(re.search(r"\b(?:spicy|hot)\b", cl_low)) and not is_neg_spicy
+            has_mild = bool(re.search(r"\bmild\b", cl_low)) and not is_med
+            for dname, sl in matched_dishes:
+                if has_spicy and sl < 3:
+                    violations.append(f"ungrounded_spice:{dname}:spicy:actual_{sl}")
+                elif has_mild and sl > 1:
+                    violations.append(f"ungrounded_spice:{dname}:mild:actual_{sl}")
+                elif is_med and not (2 <= sl <= 3):
+                    violations.append(f"ungrounded_spice:{dname}:medium:actual_{sl}")
+
     return GroundingResult(ok=len(violations) == 0, violations=violations)
 
 
@@ -331,9 +364,11 @@ def build_grounded_template_reply(facts: AllowedFacts, user_text: str = "") -> s
         if dishes:
             d = dishes[0]
             eta = d.get("eta_minutes") or r.get("eta_minutes")
+            sp = d.get("spice_level")
             eta_part = f", ~{eta} min" if eta is not None else ""
+            sp_part = f", spice {sp}/5" if sp is not None else ""
             lines.append(
-                f"- {r['name']} — {d['name']} (₹{d['price']}{eta_part})"
+                f"- {r['name']} — {d['name']} (₹{d['price']}{sp_part}{eta_part})"
             )
         else:
             eta_part = f" (~{r['eta_minutes']} min)" if r.get("eta_minutes") is not None else ""

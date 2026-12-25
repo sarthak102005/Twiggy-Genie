@@ -156,10 +156,11 @@ def _normalize_text_for_match(text: str) -> str:
 
 
 _NEGATION_PREFIX_RE = re.compile(
-    r"\b(?:other\s+than|except(?:\s+for)?|instead\s+of|not|no|without|excluding)\s+"
+    r"\b(?:apart\s+from|other\s+than|except(?:\s+for)?|besides|instead\s+of|not|no|without|"
+    r"excluding)\s+"
     r"(?:a\s+|an\s+|the\s+|any\s+)?([a-z][a-z\s]{1,28}?)"
     r"(?=\s*(?:,|;|\.|and\b|or\b|but\b|with\b|under\b|above\b|below\b|in\b|for\b|at\b|"
-    r"same\b|spicy\b|mild\b|dish\b|option|$))",
+    r"same\b|spicy\b|mild\b|dish\b|option|\?|$))",
     re.IGNORECASE,
 )
 _NEGATION_HINGLISH_RE = re.compile(
@@ -223,7 +224,7 @@ def extract_hard_terms(user_text: str) -> list[HardTerm]:
         return any(ex == nv or ex in nv.split() or ex in nv for ex in excluded)
 
     def _add(kind: Literal["restaurant", "cuisine", "dish"], value: str, label: str) -> None:
-        if kind == "dish" and _is_excluded(value):
+        if _is_excluded(value):
             return
         key = (kind, value.lower())
         if key not in seen:

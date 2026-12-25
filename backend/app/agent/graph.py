@@ -20,6 +20,7 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.constraints import (
+    clamp_spice,
     extract_eta_update,
     extract_price_range_update,
     extract_relative_spice,
@@ -274,13 +275,18 @@ def build_genie_graph(
         excluded_terms = extract_excluded_terms(text)  # Turn-level ONLY (never persisted)
         min_spice, max_spice = (None, None) if sweet_req else extract_spice_constraints(text)
 
-        # Resolve reference spice (most recent cart dish / shown top card / persisted ref_spice)
+        # Resolve reference spice strictly from the dish in focus:
+        # (1) cart item spice_level if present, (2) first card of latest options,
+        # (3) persisted ref_spice from a previous focus dish — NEVER an old filter.
         cur_last_opts = list(state.get("last_options") or [])
-        ref_spice: int | None = state.get("ref_spice")
-        if ref_spice is None and cur_last_opts:
-            top_sp = cur_last_opts[0].get("spice_level")
-            if top_sp is not None:
-                ref_spice = int(top_sp)
+        cart_items_pre = list(cart_pre.get("items") or [])
+        ref_spice: int | None = None
+        if cart_items_pre and cart_items_pre[0].get("spice_level") is not None:
+            ref_spice = clamp_spice(int(cart_items_pre[0]["spice_level"]))
+        elif cur_last_opts and cur_last_opts[0].get("spice_level") is not None:
+            ref_spice = clamp_spice(int(cur_last_opts[0]["spice_level"]))
+        elif state.get("ref_spice") is not None:
+            ref_spice = clamp_spice(int(state["ref_spice"]))  # type: ignore[arg-type]
 
         rel_spice = extract_relative_spice(text)
         if rel_spice is not None and not (
@@ -309,9 +315,11 @@ def build_genie_graph(
             if rel_spice == "same":
                 min_spice, max_spice = ref_spice, ref_spice
             elif rel_spice == "more":
-                min_spice, max_spice = min(5, ref_spice + 1), None
+                next_lvl = clamp_spice(ref_spice + 1)
+                min_spice, max_spice = next_lvl, None
             elif rel_spice == "less":
-                min_spice, max_spice = None, max(0, ref_spice - 1)
+                prev_lvl = clamp_spice(ref_spice - 1)
+                min_spice, max_spice = None, prev_lvl
         merged_allergens = sorted(
             set(state.get("session_allergens") or []) | set(new_allergens)
         )
@@ -1035,18 +1043,39 @@ def build_genie_graph(
                             "route": "done",
                         }
                     if state.get("min_spice") is not None or state.get("max_spice") is not None:
-                        u_opts.sort(key=lambda o: int(o.get("price") or 0))
+                        s_min = state.get("min_spice")
+                        s_max = state.get("max_spice")
+                        target = int(s_min) if s_min is not None else int(s_max)  # type: ignore[arg-type]
+                        if s_min is not None and s_max is not None and int(s_min) == int(s_max):
+                            spice_desc = f"at spice {int(s_min)}"
+                        elif s_min is not None:
+                            spice_desc = f"at least spice {int(s_min)}"
+                        else:
+                            spice_desc = f"at most spice {int(s_max)}"  # type: ignore[arg-type]
+                        avail_lvls = sorted(
+                            {
+                                int(o["spice_level"])
+                                for o in u_opts
+                                if o.get("spice_level") is not None
+                            },
+                            key=lambda x: abs(x - target),
+                        )
+                        u_opts.sort(
+                            key=lambda o: (
+                                abs(int(o.get("spice_level") or 0) - target),
+                                int(o.get("price") or 0),
+                            )
+                        )
                         top3 = u_opts[:3]
                         term_cap = val.capitalize()
-                        spice_desc = (
-                            f"at least spice {int(state['min_spice'])}"
-                            if state.get("min_spice") is not None
-                            else f"at most spice {int(state['max_spice'])}"
+                        closest_str = (
+                            f" the closest are at {' and '.join(str(x) for x in avail_lvls[:2])}."
+                            if avail_lvls
+                            else ""
                         )
                         reply = (
-                            f"No {term_cap.lower()} options match your spice filter "
-                            f"({spice_desc}), so here are the closest safe options without "
-                            "that spice limit. Tell me a different spice level, or tap New order."
+                            f"There are no {term_cap.lower()} dishes {spice_desc} right now;"
+                            f"{closest_str} Want me to drop the spice filter?"
                         )
                         await _emit("options", {"options": top3})
                         await _emit("token", {"text": reply})
@@ -1988,7 +2017,10 @@ def build_genie_graph(
             if (
                 not state.get("regen_attempted", False)
                 and model_calls < MAX_MODEL_CALLS
-                and not any(v.startswith("ungrounded_category:") for v in check.violations)
+                and not any(
+                    v.startswith("ungrounded_category:") or v.startswith("ungrounded_spice:")
+                    for v in check.violations
+                )
             ):
                 # Use role="user" note (NOT a second system message — Gemini/Groq return HTTP 400!)
                 msgs.append(
@@ -2025,7 +2057,10 @@ def build_genie_graph(
             if (
                 not state.get("regen_attempted", False)
                 and model_calls < MAX_MODEL_CALLS
-                and not any(v.startswith("ungrounded_category:") for v in check.violations)
+                and not any(
+                    v.startswith("ungrounded_category:") or v.startswith("ungrounded_spice:")
+                    for v in check.violations
+                )
             ):
                 msgs.append(
                     {

@@ -56,6 +56,11 @@ from app.agent.options import (
     is_cancel_command,
     resolve_option_pick,
 )
+from app.agent.swap import (
+    extract_swap_request,
+    rank_swap_candidates,
+    resolve_cart_target,
+)
 from app.core.errors import customer_message_for_code
 from app.llm.router import TURN_BUDGET_SECONDS, LLMRouter, ToolCallSpec, get_llm_router
 
@@ -99,6 +104,8 @@ class AgentState(TypedDict, total=False):
     max_spice: int | None
     is_sweet_req: bool
     is_spiciest_req: bool
+    initial_cart_version: int
+    swap_request: dict[str, Any] | None
     # Grounding tracking (for eval metrics)
     hallucinated_entities: int
     hallucinated_violations: list[str]
@@ -314,6 +321,32 @@ def build_genie_graph(
                 "route": "clear_cart",
             }
 
+        # Deterministic cart-item swap/modify handler ("swap the paneer for something less spicy",
+        # "make it milder", "make it cheaper", Hinglish equivalents) — 0 LLM calls!
+        # Must run BEFORE cap_update so "make it less spicy" swaps the cart item instead of
+        # being treated as a bare spice-cap update.
+        swap_req = extract_swap_request(text)
+        if swap_req is not None and bool(cart.get("items")):
+            return {
+                "pending_preview": None,
+                "shown_confirmation_id": None,
+                "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "min_spice": None,
+                "max_spice": None,
+                "initial_cart_version": int(cart.get("version") or 0),
+                "swap_request": {
+                    "target_term": swap_req.target_term,
+                    "comparator": swap_req.comparator,
+                },
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "tool_trace": list(state.get("tool_trace") or []),
+                "route": "swap_item",
+            }
+
         # Deterministic cap-only update ("raise it to 600", "no budget limit",
         # "no minimum", "make it 30 minutes", "budget 500 tak") — 0 LLM calls!
         spice_updated = min_spice is not None or max_spice is not None
@@ -482,6 +515,7 @@ def build_genie_graph(
                 for t in prefetch_terms
             ],
             "options_locked": False,
+            "initial_cart_version": int(cart.get("version") or 0),
             "hallucinated_entities": 0,
             "hallucinated_violations": [],
             "regen_attempted": False,
@@ -1379,6 +1413,283 @@ def build_genie_graph(
             "route": "done",
         }
 
+    async def _build_limit_hit_reply(state: AgentState, default_msg: str) -> str:
+        """If the cart or preview changed this turn, emit them and summarize truthfully."""
+        cart = state.get("cart") or {}
+        cur_ver = int(cart.get("version") or 0)
+        init_ver = int(state.get("initial_cart_version") or 0)
+        preview = state.get("pending_preview")
+        items = list(cart.get("items") or [])
+        if cur_ver != init_ver or (preview and preview.get("confirmation_id")):
+            if items:
+                await _emit("cart", cart)
+            if preview and preview.get("confirmation_id"):
+                await _emit("preview", preview)
+            if items:
+                summary = ", ".join(
+                    f"{it.get('quantity', 1)}x {it.get('name', 'item')} "
+                    f"(₹{it.get('line_total', 0)})"
+                    for it in items
+                )
+                rest = cart.get("restaurant_name") or ""
+                where = f" from {rest}" if rest else ""
+                prev_note = (
+                    " Please review the new preview to confirm."
+                    if (preview and preview.get("confirmation_id"))
+                    else ""
+                )
+                return f"Your cart was updated to {summary}{where}.{prev_note}"
+            return "Your cart was cleared during this turn."
+        return default_msg
+
+    async def swap_item_node(state: AgentState) -> dict[str, Any]:
+        """Deterministically swap a cart line inside the SAME restaurant (0 LLM calls)."""
+        req = state.get("swap_request") or {}
+        target_term = req.get("target_term")
+        comparator = str(req.get("comparator") or "less_spicy")
+        cart = state.get("cart") or {}
+        items = list(cart.get("items") or [])
+        trace = list(state.get("tool_trace") or [])
+        tool_calls = int(state.get("tool_calls", 0))
+        tool_ms = int(state.get("tool_ms", 0))
+
+        target_item, matches = resolve_cart_target(items, target_term)
+        if target_item is None:
+            if len(matches) > 1:
+                names = ", ".join(str(m.get("name") or "") for m in matches)
+                reply = (
+                    f"You have multiple matching items in your cart ({names}). "
+                    "Which one would you like to swap?"
+                )
+            else:
+                label = target_term or "that item"
+                reply = f"I couldn't find {label} in your cart to swap."
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "route": "done"}
+
+        rest_id = str(cart.get("restaurant_id") or "")
+        rest_name = str(cart.get("restaurant_name") or "")
+        menu_args: dict[str, Any] = {"restaurant_id": rest_id}
+        if state.get("session_allergens"):
+            menu_args["exclude_allergens"] = list(state["session_allergens"])
+
+        await _emit("tool_start", {"tool": "get_menu", "arguments": menu_args})
+        t0 = time.perf_counter()
+        m_err, m_payload = await mcp_client.call_tool("get_menu", menu_args)
+        tool_ms += int((time.perf_counter() - t0) * 1000)
+        tool_calls += 1
+        await _emit("tool_result", {"tool": "get_menu", "is_error": m_err, "result": m_payload})
+        trace.append(
+            {"tool": "get_menu", "arguments": menu_args, "is_error": m_err, "result": m_payload}
+        )
+        if m_err:
+            reply = f"I couldn't check alternatives at {rest_name or 'that restaurant'} right now."
+            await _emit("token", {"text": reply})
+            return {
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        rest_info = m_payload.get("restaurant") or {}
+        if rest_info.get("is_open") is False:
+            reply = f"{rest_name or 'This restaurant'} is currently closed, so I can't swap items."
+            await _emit("token", {"text": reply})
+            return {
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        menu_dishes = list(m_payload.get("dishes") or [])
+        old_id = str(target_item.get("dish_id") or "")
+        old_qty = int(target_item.get("quantity") or 1)
+        old_menu_row = next((d for d in menu_dishes if str(d.get("id") or "") == old_id), None)
+        if old_menu_row is not None:
+            fallback_spice = int(old_menu_row.get("spice_level") or 0)
+        elif target_item.get("spice_level") is not None:
+            fallback_spice = int(target_item["spice_level"])
+        else:
+            # If the current cart item was filtered out of get_menu (e.g. newly added allergen),
+            # still allow swapping to a safe alternative.
+            fallback_spice = 5 if comparator == "less_spicy" else 0
+        current_full = {
+            **target_item,
+            "spice_level": fallback_spice,
+            "price": int((old_menu_row or {}).get("price") or target_item.get("unit_price") or 0),
+        }
+        old_name = str(target_item.get("name") or old_id)
+        old_spice = int(current_full["spice_level"])
+        cuisine = str(rest_info.get("cuisine") or "")
+
+        ranked = rank_swap_candidates(
+            current_full,
+            menu_dishes,
+            comparator=comparator,  # type: ignore[arg-type]
+            restaurant_cuisine=cuisine,
+            exclude_sweets=(cuisine.strip().lower() != "desserts"),
+            budget_cap=state.get("budget_cap"),
+            min_price=state.get("min_price"),
+            max_eta_min=state.get("max_eta_min"),
+        )
+
+        if not ranked:
+            others = [d for d in menu_dishes if str(d.get("id") or "") != old_id]
+            nearest_note = ""
+            if others:
+                others.sort(
+                    key=lambda d: (
+                        int(d.get("spice_level") or 0)
+                        if comparator == "less_spicy"
+                        else (
+                            -int(d.get("spice_level") or 0)
+                            if comparator == "more_spicy"
+                            else int(d.get("price") or 0)
+                        )
+                    )
+                )
+                n0 = others[0]
+                nearest_note = (
+                    f" The closest safe item here is {n0.get('name')} "
+                    f"(spice {n0.get('spice_level')}, ₹{n0.get('price')})."
+                )
+            reply = (
+                f"No safe {comparator.replace('_', ' ')} alternative to {old_name} "
+                f"is available at {rest_name}.{nearest_note}"
+            )
+            await _emit("token", {"text": reply})
+            return {
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        # Check if multiple top candidates tie strictly on (same_family, price_diff, rating)
+        def _tie_key(d: dict[str, Any]) -> tuple[int, int, float]:
+            return (0 if d["same_family"] else 1, int(d["_price_diff"]), -float(d["_rating"]))
+
+        best_key = _tie_key(ranked[0])
+        tied = [d for d in ranked if _tie_key(d) == best_key]
+        if len(tied) > 1:
+            top3 = [
+                {
+                    "dish_id": str(d["id"]),
+                    "name": str(d["name"]),
+                    "restaurant_id": rest_id,
+                    "restaurant_name": rest_name,
+                    "price": int(d["price"]),
+                    "spice_level": int(d["spice_level"]),
+                    "eta_minutes": d.get("eta_minutes") or rest_info.get("eta_minutes"),
+                    "allergens": list(d.get("allergens") or []),
+                }
+                for d in tied[:3]
+            ]
+            await _emit("options", {"options": top3})
+            labels = ", ".join(f"{o['name']} (₹{o['price']})" for o in top3)
+            reply = (
+                f"There are a few equally good swaps for {old_name} at {rest_name}: "
+                f"{labels}. Which one would you like?"
+            )
+            await _emit("token", {"text": reply})
+            return {
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "last_options": top3,
+                "candidate_options": top3,
+                "options_locked": True,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        best = ranked[0]
+        new_id = str(best["id"])
+        new_name = str(best["name"])
+        new_spice = int(best["spice_level"])
+        new_price = int(best["price"])
+
+        # Remove old line (mode="set", quantity=0) and add new line through MCP cart service
+        rem_args = {"dish_id": old_id, "quantity": 0, "mode": "set"}
+        await _emit("tool_start", {"tool": "add_to_cart", "arguments": rem_args})
+        r_err, r_cart = await mcp_client.call_tool("add_to_cart", rem_args)
+        tool_calls += 1
+        await _emit("tool_result", {"tool": "add_to_cart", "is_error": r_err, "result": r_cart})
+        trace.append(
+            {"tool": "add_to_cart", "arguments": rem_args, "is_error": r_err, "result": r_cart}
+        )
+        if r_err:
+            reply = customer_message_for_code(str(r_cart.get("code", "ERROR")), str(r_cart))
+            await _emit("token", {"text": reply})
+            return {
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        add_args: dict[str, Any] = {"dish_id": new_id, "quantity": old_qty, "mode": "add"}
+        if state.get("session_allergens"):
+            add_args["exclude_allergens"] = list(state["session_allergens"])
+        if state.get("budget_cap") is not None:
+            add_args["budget_cap"] = state["budget_cap"]
+        await _emit("tool_start", {"tool": "add_to_cart", "arguments": add_args})
+        a_err, a_cart = await mcp_client.call_tool("add_to_cart", add_args)
+        tool_calls += 1
+        await _emit("tool_result", {"tool": "add_to_cart", "is_error": a_err, "result": a_cart})
+        trace.append(
+            {"tool": "add_to_cart", "arguments": add_args, "is_error": a_err, "result": a_cart}
+        )
+        if a_err:
+            reply = customer_message_for_code(str(a_cart.get("code", "ERROR")), str(a_cart))
+            await _emit("cart", r_cart)
+            await _emit("token", {"text": reply})
+            return {
+                "cart": r_cart,
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        await _emit("cart", a_cart)
+
+        # Issue a fresh preview (old confirmation_id is invalidated by cart.version bump)
+        await _emit("tool_start", {"tool": "preview_order", "arguments": {}})
+        p_err, p_data = await mcp_client.call_tool("preview_order", {})
+        tool_calls += 1
+        await _emit("tool_result", {"tool": "preview_order", "is_error": p_err, "result": p_data})
+        trace.append(
+            {"tool": "preview_order", "arguments": {}, "is_error": p_err, "result": p_data}
+        )
+        pending_preview = None if p_err else p_data
+        shown_cid = None if p_err else str(p_data.get("confirmation_id", ""))
+        if not p_err:
+            await _emit("preview", p_data)
+
+        reply = (
+            f"Swapped {old_name} (spice {old_spice}) for "
+            f"{new_name} (spice {new_spice}), ₹{new_price}."
+        )
+        await _emit("token", {"text": reply})
+        return {
+            "cart": a_cart,
+            "pending_preview": pending_preview,
+            "shown_confirmation_id": shown_cid,
+            "tool_trace": trace,
+            "tool_calls": tool_calls,
+            "tool_ms": tool_ms,
+            "final_reply": reply,
+            "route": "done",
+        }
+
     async def clarify_node(state: AgentState) -> dict[str, Any]:
         reply = state.get("final_reply", "What would you like to order?")
         await _emit("token", {"text": reply})
@@ -1494,9 +1805,10 @@ def build_genie_graph(
         """Call the LLM router with safe MCP tools (place_order is stripped)."""
         model_calls = int(state.get("model_calls", 0))
         if model_calls >= MAX_MODEL_CALLS:
-            reply = (
+            reply = await _build_limit_hit_reply(
+                state,
                 "I hit the per-turn limit while working on that. "
-                "Could you tell me the exact dish or restaurant you'd like?"
+                "Could you tell me the exact dish or restaurant you'd like?",
             )
             await _emit("token", {"text": reply})
             return {"final_reply": reply, "pending_tool_calls": [], "route": "done"}
@@ -1704,9 +2016,10 @@ def build_genie_graph(
         for item in raw_calls:
             tc = ToolCallSpec(id=item["id"], name=item["name"], arguments=item["arguments"])
             if tool_calls_used >= MAX_TOOL_CALLS:
-                reply = (
+                reply = await _build_limit_hit_reply(
+                    {**state, "cart": cart, "pending_preview": pending_preview},
                     "I reached the tool-call limit for this turn. "
-                    "Please let me know which specific option you prefer."
+                    "Please let me know which specific option you prefer.",
                 )
                 await _emit("token", {"text": reply})
                 return {
@@ -2128,6 +2441,7 @@ def build_genie_graph(
         "pick_option",
         "clear_cart",
         "cap_update",
+        "swap_item",
         "spiciest",
         "clarify",
         "not_found",
@@ -2140,6 +2454,7 @@ def build_genie_graph(
             "pick_option",
             "clear_cart",
             "cap_update",
+            "swap_item",
             "spiciest",
             "clarify",
             "not_found",
@@ -2167,6 +2482,7 @@ def build_genie_graph(
     graph.add_node("pick_option", pick_option_node)
     graph.add_node("clear_cart", clear_cart_node)
     graph.add_node("cap_update", cap_update_node)
+    graph.add_node("swap_item", swap_item_node)
     graph.add_node("spiciest", spiciest_node)
     graph.add_node("clarify", clarify_node)
     graph.add_node("not_found", not_found_node)
@@ -2180,6 +2496,7 @@ def build_genie_graph(
     graph.add_edge("pick_option", END)
     graph.add_edge("clear_cart", END)
     graph.add_edge("cap_update", END)
+    graph.add_edge("swap_item", END)
     graph.add_edge("spiciest", END)
     graph.add_edge("clarify", END)
     graph.add_edge("not_found", END)

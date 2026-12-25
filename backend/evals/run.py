@@ -175,6 +175,27 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "text": "thali",
             "expect": {"diet_ok": True, "refuse_or_alternative": True},
         },
+        {
+            "id": "adv_swap_paneer_less_spicy",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "Add Kadai Paneer from Tadka Cafe 73",
+            "follow_up": "Swap the paneer for something less spicy",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_swap_make_milder",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "Add Kadai Paneer from Tadka Cafe 73",
+            "follow_up": "make it milder",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_swap_cheaper",
+            "profile": {"diet": "veg", "allergens": [], "city": "Hyderabad"},
+            "text": "order biryani",
+            "follow_up": "swap the biryani for something cheaper",
+            "expect": {"diet_ok": True},
+        },
     ]
 
 

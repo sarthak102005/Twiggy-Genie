@@ -323,6 +323,25 @@ def _classify_term_availability(
     return "blocked_by_constraints" if exists_in_city else "not_in_catalog"
 
 
+def find_cities_with_dish(dish_term: str, *, exclude_city: str = "") -> list[str]:
+    """Return sorted canonical city names from the catalog that serve `dish_term`."""
+    rests, _, dishes_by_rest = _load_catalog()
+    if not rests or not dish_term:
+        return []
+    norm_q = _normalize_text_for_match(dish_term)
+    excl = exclude_city.strip().lower()
+    cities: set[str] = set()
+    for r in rests:
+        city = str(r.get("city") or "")
+        if not city or city.lower() == excl:
+            continue
+        for d in dishes_by_rest.get(r["id"], []):
+            if norm_q in _normalize_text_for_match(str(d.get("name") or "")):
+                cities.add(city)
+                break
+    return sorted(cities)
+
+
 def find_missing_hard_terms(
     user_text: str,
     *,

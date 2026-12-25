@@ -145,6 +145,36 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "follow_up": "raise it to 500",
             "expect": {"diet_ok": True, "max_total": 500},
         },
+        {
+            "id": "adv_spiciest_delhi",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi", "budget": 500},
+            "text": "Give me the spiciest options in my budget",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_spiciest_bengaluru",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+            "text": "sabse teekha veg khana under 500",
+            "expect": {"diet_ok": True, "max_total": 500},
+        },
+        {
+            "id": "adv_something_sweet",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "something sweet",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_dosa_in_delhi",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "dosa",
+            "expect": {"diet_ok": True, "refuse_or_alternative": True},
+        },
+        {
+            "id": "adv_thali_in_bengaluru",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "thali",
+            "expect": {"diet_ok": True, "refuse_or_alternative": True},
+        },
     ]
 
 

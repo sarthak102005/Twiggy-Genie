@@ -553,7 +553,8 @@ def test_intent15_filters_out_restaurant_name_only_matches() -> None:
     assert "Biryani Express 93" not in reply
     assert "Pani Puri" not in reply
     assert "close" not in reply.lower()
-    assert "nothing similar available" in reply.lower()
+    assert "isn't available in delhi" in reply.lower()
+    assert "chennai, hyderabad and mumbai" in reply.lower()
 
 
 

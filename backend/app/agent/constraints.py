@@ -318,16 +318,42 @@ _MILD_RE = re.compile(
     r"\b(?:mild|not\s+spicy|less\s+spicy|no\s+spice|low\s+spice|kam\s+tikha|kam\s+teekha)\b",
     re.IGNORECASE,
 )
+_SPICIEST_RE = re.compile(
+    r"\b(?:spiciest|hottest|most\s+spicy|sabse\s+teekha|sabse\s+tikha|max(?:imum)?\s+spice)\b",
+    re.IGNORECASE,
+)
+_VERY_SPICY_RE = re.compile(
+    r"\b(?:very\s+spicy|extra\s+spicy|bahut\s+teekha|bahut\s+tikha|super\s+spicy)\b",
+    re.IGNORECASE,
+)
 _SPICY_RE = re.compile(
-    r"\b(?:spicy|hot|fiery|tikha|teekha|mirchi|extra\s+spicy|very\s+spicy|chatpata)\b",
+    r"\b(?:spicy|hot|fiery|tikha|teekha|mirchi|chatpata)\b",
+    re.IGNORECASE,
+)
+_SWEET_REQ_RE = re.compile(
+    r"\b(?:something\s+sweet|sweets?|desserts?|mithai|meetha|metha)\b",
     re.IGNORECASE,
 )
 
 
+def is_spiciest_request(text: str) -> bool:
+    """Return True for superlative spice requests ('spiciest', 'hottest', 'sabse teekha')."""
+    return bool(_SPICIEST_RE.search(text or ""))
+
+
+def is_sweet_request(text: str) -> bool:
+    """Return True when the user explicitly asks for sweets/desserts."""
+    return bool(_SWEET_REQ_RE.search(text or ""))
+
+
 def extract_spice_constraints(text: str) -> tuple[int | None, int | None]:
-    """Map spice words deterministically: 'mild' -> max_spice=1, 'spicy' -> min_spice=3."""
+    """Map spice words deterministically (ignoring spice filters on sweet requests)."""
+    if is_sweet_request(text):
+        return None, None
     if _MILD_RE.search(text):
         return None, 1
+    if _VERY_SPICY_RE.search(text):
+        return 4, None
     if _SPICY_RE.search(text):
         return 3, None
     return None, None

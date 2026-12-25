@@ -63,6 +63,15 @@ _REDUNDANT_DIET_CUISINES: frozenset[str] = frozenset(
 )
 
 
+def is_sweet(cuisine: str | None) -> bool:
+    """Return True iff the restaurant cuisine is 'Desserts'.
+
+    Dataset invariant: sweets are exactly the dishes of Desserts restaurants.
+    NEVER infer sweetness from spice_level (hundreds of non-sweet dishes have spice <= 1).
+    """
+    return (cuisine or "").strip().lower() == "desserts"
+
+
 def _valid_cuisines(db: Session) -> list[str]:
     stmt = select(Restaurant.cuisine).distinct().order_by(Restaurant.cuisine.asc())
     return [str(c) for c in db.scalars(stmt).all() if c]
@@ -81,6 +90,7 @@ def search_restaurants_with_notes(
     max_eta_min: int | None = None,
     min_spice: int | None = None,
     max_spice: int | None = None,
+    exclude_sweets: bool = False,
     exclude_allergens: list[str] | None = None,
     limit: int = 10,
 ) -> tuple[list[dict[str, Any]], str]:
@@ -118,6 +128,8 @@ def search_restaurants_with_notes(
             stmt = stmt.where(func.lower(Restaurant.cuisine) == matched.lower())
     if min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= float(min_rating))
+    if exclude_sweets:
+        stmt = stmt.where(func.lower(Restaurant.cuisine) != "desserts")
     stmt = stmt.order_by(Restaurant.is_open.desc(), Restaurant.rating.desc())
 
     restaurants = db.scalars(stmt).all()
@@ -209,6 +221,7 @@ def search_restaurants(
     max_eta_min: int | None = None,
     min_spice: int | None = None,
     max_spice: int | None = None,
+    exclude_sweets: bool = False,
     exclude_allergens: list[str] | None = None,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
@@ -225,6 +238,7 @@ def search_restaurants(
         max_eta_min=max_eta_min,
         min_spice=min_spice,
         max_spice=max_spice,
+        exclude_sweets=exclude_sweets,
         exclude_allergens=exclude_allergens,
         limit=limit,
     )

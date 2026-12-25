@@ -26,13 +26,20 @@ from app.agent.constraints import (
     extract_spice_constraints,
     format_history_plain_text,
     is_cap_only_update,
+    is_spiciest_request,
     is_strict_affirmative,
+    is_sweet_request,
     merge_budget_caps,
     merge_eta_caps,
     needs_clarification,
     trim_tool_result,
 )
-from app.agent.entity_resolver import HardTerm, extract_hard_terms, find_missing_hard_terms
+from app.agent.entity_resolver import (
+    HardTerm,
+    extract_hard_terms,
+    find_cities_with_dish,
+    find_missing_hard_terms,
+)
 from app.agent.grounding import (
     build_grounded_template_reply,
     collect_allowed_facts,
@@ -90,6 +97,8 @@ class AgentState(TypedDict, total=False):
     max_eta_min: int | None
     min_spice: int | None
     max_spice: int | None
+    is_sweet_req: bool
+    is_spiciest_req: bool
     # Grounding tracking (for eval metrics)
     hallucinated_entities: int
     hallucinated_violations: list[str]
@@ -247,7 +256,9 @@ def build_genie_graph(
         new_allergens, _ = extract_session_constraints(text)
         min_updated, new_min_val, budget_updated, new_budget_val = extract_price_range_update(text)
         eta_updated, new_eta_val = extract_eta_update(text)
-        min_spice, max_spice = extract_spice_constraints(text)
+        sweet_req = is_sweet_request(text)
+        spiciest_req = (not sweet_req) and is_spiciest_request(text)
+        min_spice, max_spice = (None, None) if sweet_req else extract_spice_constraints(text)
         merged_allergens = sorted(
             set(state.get("session_allergens") or []) | set(new_allergens)
         )
@@ -333,6 +344,47 @@ def build_genie_graph(
                 "hallucinated_violations": [],
                 "tool_trace": list(state.get("tool_trace") or []),
                 "route": "cap_update",
+            }
+
+        # Deterministic superlative spice path ("spiciest", "hottest", "sabse teekha")
+        if spiciest_req:
+            return {
+                "pending_preview": pending,
+                "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "min_spice": None,
+                "max_spice": None,
+                "is_sweet_req": False,
+                "is_spiciest_req": True,
+                "last_options": last_options,
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "tool_trace": list(state.get("tool_trace") or []),
+                "route": "spiciest",
+            }
+
+        # Deterministic sweet/dessert request ("something sweet", "mithai", "meetha")
+        # Always searches Desserts cuisine with NO spice filter.
+        if sweet_req:
+            return {
+                "pending_preview": pending,
+                "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "min_spice": None,
+                "max_spice": None,
+                "is_sweet_req": True,
+                "is_spiciest_req": False,
+                "last_options": last_options,
+                "matched_terms": [{"kind": "cuisine", "value": "Desserts", "label": "Desserts"}],
+                "options_locked": False,
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "tool_trace": list(state.get("tool_trace") or []),
+                "route": "prefetch_options",
             }
 
         # Check clarifying question before calling the LLM
@@ -421,6 +473,8 @@ def build_genie_graph(
             "max_eta_min": merged_eta,
             "min_spice": min_spice,
             "max_spice": max_spice,
+            "is_sweet_req": False,
+            "is_spiciest_req": False,
             "last_options": last_options,
             "candidate_options": list(last_options),
             "matched_terms": [
@@ -1174,6 +1228,157 @@ def build_genie_graph(
             "route": "done",
         }
 
+    async def spiciest_node(state: AgentState) -> dict[str, Any]:
+        """Deterministically find the highest spice level in open non-sweet restaurants."""
+        base_args: dict[str, Any] = {"limit": 15, "exclude_sweets": True}
+        if state.get("session_allergens"):
+            base_args["exclude_allergens"] = list(state["session_allergens"])
+        if state.get("min_price") is not None:
+            base_args["min_price"] = state["min_price"]
+        if state.get("budget_cap") is not None:
+            base_args["max_price"] = state["budget_cap"]
+        if state.get("max_eta_min") is not None:
+            base_args["max_eta_min"] = state["max_eta_min"]
+
+        trace = list(state.get("tool_trace") or [])
+        tool_ms = int(state.get("tool_ms", 0))
+        tool_calls = int(state.get("tool_calls", 0))
+
+        def _extract_level(payload: dict[str, Any], target_lvl: int) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            for r in payload.get("restaurants") or []:
+                if r.get("is_open") is False:
+                    continue
+                if str(r.get("cuisine") or "").strip().lower() == "desserts":
+                    continue
+                for d in r.get("matching_dishes") or []:
+                    if int(d.get("spice_level") or 0) != target_lvl:
+                        continue
+                    found.append(
+                        {
+                            "dish_id": str(d.get("id", "")),
+                            "name": str(d.get("name", "")),
+                            "restaurant_id": str(r.get("id", "")),
+                            "restaurant_name": str(r.get("name", "")),
+                            "price": int(d.get("price") or 0),
+                            "spice_level": int(d.get("spice_level") or 0),
+                            "rating": float(d.get("rating") or r.get("rating") or 0.0),
+                            "eta_minutes": d.get("eta_minutes") or r.get("eta_minutes"),
+                            "allergens": list(d.get("allergens") or []),
+                        }
+                    )
+            found.sort(key=lambda o: (-o["spice_level"], -o["rating"], o["price"]))
+            return found
+
+        best_lvl: int | None = None
+        best_opts: list[dict[str, Any]] = []
+        for lvl in (5, 4, 3, 2, 1):
+            args = {**base_args, "min_spice": lvl, "max_spice": lvl}
+            await _emit("tool_start", {"tool": "search_restaurants", "arguments": args})
+            t0 = time.perf_counter()
+            is_err, payload = await mcp_client.call_tool("search_restaurants", args)
+            tool_ms += int((time.perf_counter() - t0) * 1000)
+            tool_calls += 1
+            await _emit(
+                "tool_result",
+                {"tool": "search_restaurants", "is_error": is_err, "result": payload},
+            )
+            trace.append(
+                {
+                    "tool": "search_restaurants",
+                    "arguments": args,
+                    "is_error": is_err,
+                    "result": payload,
+                }
+            )
+            if not is_err:
+                matches = _extract_level(payload, lvl)
+                if matches:
+                    best_lvl = lvl
+                    best_opts = matches[:5]
+                    break
+
+        # Check if a session price/ETA cap hid hotter options
+        cap_note = ""
+        has_cap = (
+            state.get("budget_cap") is not None
+            or state.get("min_price") is not None
+            or state.get("max_eta_min") is not None
+        )
+        if has_cap and (best_lvl is None or best_lvl < 5):
+            hotter_from = (best_lvl + 1) if best_lvl is not None else 1
+            uncapped_base: dict[str, Any] = {
+                "limit": 5,
+                "exclude_sweets": True,
+                "min_spice": hotter_from,
+            }
+            if state.get("session_allergens"):
+                uncapped_base["exclude_allergens"] = list(state["session_allergens"])
+            await _emit("tool_start", {"tool": "search_restaurants", "arguments": uncapped_base})
+            u_err, u_payload = await mcp_client.call_tool("search_restaurants", uncapped_base)
+            tool_calls += 1
+            trace.append(
+                {
+                    "tool": "search_restaurants",
+                    "arguments": uncapped_base,
+                    "is_error": u_err,
+                    "result": u_payload,
+                }
+            )
+            if not u_err:
+                hotter_prices: list[int] = []
+                hotter_lvls: list[int] = []
+                for r in u_payload.get("restaurants") or []:
+                    if r.get("is_open") is False:
+                        continue
+                    if str(r.get("cuisine") or "").strip().lower() == "desserts":
+                        continue
+                    for d in r.get("matching_dishes") or []:
+                        sl = int(d.get("spice_level") or 0)
+                        if sl >= hotter_from:
+                            hotter_lvls.append(sl)
+                            hotter_prices.append(int(d.get("price") or 0))
+                if hotter_lvls and state.get("budget_cap") is not None:
+                    min_hp = min(hotter_prices)
+                    max_hl = max(hotter_lvls)
+                    cap_note = (
+                        f" Hotter options (up to spice {max_hl}/5) start at ₹{min_hp}, "
+                        f"above your ₹{int(state['budget_cap'])} limit."
+                    )
+
+        if best_opts and best_lvl is not None:
+            await _emit("options", {"options": best_opts})
+            names = ", ".join(
+                f"{o['name']} from {o['restaurant_name']} (₹{o['price']})"
+                for o in best_opts[:3]
+            )
+            scope = "in your budget" if state.get("budget_cap") is not None else "open right now"
+            reply = (
+                f"The spiciest savoury options {scope} are at spice {best_lvl}/5: "
+                f"{names}.{cap_note}"
+            )
+            await _emit("token", {"text": reply})
+            return {
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "last_options": best_opts,
+                "candidate_options": best_opts,
+                "options_locked": True,
+                "final_reply": reply,
+                "route": "done",
+            }
+
+        reply = f"No savoury spicy options matched your current filters.{cap_note}"
+        await _emit("token", {"text": reply})
+        return {
+            "tool_trace": trace,
+            "tool_calls": tool_calls,
+            "tool_ms": tool_ms,
+            "final_reply": reply,
+            "route": "done",
+        }
+
     async def clarify_node(state: AgentState) -> dict[str, Any]:
         reply = state.get("final_reply", "What would you like to order?")
         await _emit("token", {"text": reply})
@@ -1233,6 +1438,35 @@ def build_genie_graph(
             alt_opts = _filter_close_alternatives(a_payload, broader_term)
             if alt_opts:
                 await _emit("options", {"options": alt_opts})
+
+        # When nothing close exists in the user's city and the dish exists in other cities,
+        # name those cities plainly and do NOT suggest unrelated dishes.
+        if (
+            not alt_opts
+            and first.get("kind") == "dish"
+            and str(first.get("reason")) == "not_in_catalog"
+        ):
+            other_cities = find_cities_with_dish(
+                str(first.get("value") or ""), exclude_city=city
+            )
+            if other_cities:
+                dish_label = str(first.get("label") or first.get("value") or "That dish").strip()
+                dish_cap = dish_label[:1].upper() + dish_label[1:]
+                if len(other_cities) == 1:
+                    city_list = other_cities[0]
+                else:
+                    city_list = f"{', '.join(other_cities[:-1])} and {other_cities[-1]}"
+                reply = (
+                    f"{dish_cap} isn't available in {city}; "
+                    f"it's available in {city_list}."
+                )
+                await _emit("token", {"text": reply})
+                return {
+                    "tool_trace": trace,
+                    "alternatives_only": True,
+                    "final_reply": reply,
+                    "route": "done",
+                }
 
         label_args = {
             "query": first.get("label") or first.get("value") or "",
@@ -1520,6 +1754,13 @@ def build_genie_graph(
                     args["min_spice"] = state["min_spice"]
                 if state.get("max_spice") is not None and args.get("max_spice") is None:
                     args["max_spice"] = state["max_spice"]
+                if state.get("is_sweet_req"):
+                    args["cuisine"] = "Desserts"
+                    args.pop("min_spice", None)
+                    args.pop("max_spice", None)
+                    args["exclude_sweets"] = False
+                elif args.get("min_spice") is not None or args.get("max_spice") is not None:
+                    args["exclude_sweets"] = True
             if tc.name == "add_to_cart" and budget_cap is not None:
                 args["budget_cap"] = merge_budget_caps(args.get("budget_cap"), budget_cap)
 
@@ -1887,6 +2128,7 @@ def build_genie_graph(
         "pick_option",
         "clear_cart",
         "cap_update",
+        "spiciest",
         "clarify",
         "not_found",
         "prefetch_options",
@@ -1898,6 +2140,7 @@ def build_genie_graph(
             "pick_option",
             "clear_cart",
             "cap_update",
+            "spiciest",
             "clarify",
             "not_found",
             "prefetch_options",
@@ -1924,6 +2167,7 @@ def build_genie_graph(
     graph.add_node("pick_option", pick_option_node)
     graph.add_node("clear_cart", clear_cart_node)
     graph.add_node("cap_update", cap_update_node)
+    graph.add_node("spiciest", spiciest_node)
     graph.add_node("clarify", clarify_node)
     graph.add_node("not_found", not_found_node)
     graph.add_node("prefetch_options", prefetch_options_node)
@@ -1936,6 +2180,7 @@ def build_genie_graph(
     graph.add_edge("pick_option", END)
     graph.add_edge("clear_cart", END)
     graph.add_edge("cap_update", END)
+    graph.add_edge("spiciest", END)
     graph.add_edge("clarify", END)
     graph.add_edge("not_found", END)
     graph.add_conditional_edges("prefetch_options", _route_after_tools)

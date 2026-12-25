@@ -22,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 from app.agent.constraints import (
     extract_eta_update,
     extract_price_range_update,
+    extract_relative_spice,
     extract_session_constraints,
     extract_spice_constraints,
     format_history_plain_text,
@@ -36,6 +37,7 @@ from app.agent.constraints import (
 )
 from app.agent.entity_resolver import (
     HardTerm,
+    extract_excluded_terms,
     extract_hard_terms,
     find_cities_with_dish,
     find_missing_hard_terms,
@@ -102,6 +104,9 @@ class AgentState(TypedDict, total=False):
     max_eta_min: int | None
     min_spice: int | None
     max_spice: int | None
+    ref_spice: int | None
+    excluded_terms: list[str]
+    turn_options_emitted: bool
     is_sweet_req: bool
     is_spiciest_req: bool
     initial_cart_version: int
@@ -249,6 +254,7 @@ def build_genie_graph(
         """Deterministic gate: strict affirmative + pending preview -> place_order_gate."""
         text = state.get("user_text", "")
         pending = state.get("pending_preview")
+        cart_pre = state.get("cart") or {}
         confirm_pressed = bool(state.get("confirm_pressed", False))
 
         if pending and pending.get("confirmation_id"):
@@ -265,7 +271,47 @@ def build_genie_graph(
         eta_updated, new_eta_val = extract_eta_update(text)
         sweet_req = is_sweet_request(text)
         spiciest_req = (not sweet_req) and is_spiciest_request(text)
+        excluded_terms = extract_excluded_terms(text)  # Turn-level ONLY (never persisted)
         min_spice, max_spice = (None, None) if sweet_req else extract_spice_constraints(text)
+
+        # Resolve reference spice (most recent cart dish / shown top card / persisted ref_spice)
+        cur_last_opts = list(state.get("last_options") or [])
+        ref_spice: int | None = state.get("ref_spice")
+        if ref_spice is None and cur_last_opts:
+            top_sp = cur_last_opts[0].get("spice_level")
+            if top_sp is not None:
+                ref_spice = int(top_sp)
+
+        rel_spice = extract_relative_spice(text)
+        if rel_spice is not None and not (
+            extract_swap_request(text) and bool(cart_pre.get("items"))
+        ):
+            if ref_spice is None:
+                q_msg = (
+                    "Which dish's spice level should I match? "
+                    "Pick a dish or tell me a spice level from 0 to 5."
+                )
+                return {
+                    "pending_preview": pending,
+                    "session_allergens": sorted(
+                        set(state.get("session_allergens") or []) | set(new_allergens)
+                    ),
+                    "min_price": new_min_val if min_updated else state.get("min_price"),
+                    "budget_cap": new_budget_val if budget_updated else state.get("budget_cap"),
+                    "max_eta_min": new_eta_val if eta_updated else state.get("max_eta_min"),
+                    "excluded_terms": excluded_terms,
+                    "turn_options_emitted": False,
+                    "hallucinated_entities": 0,
+                    "hallucinated_violations": [],
+                    "final_reply": q_msg,
+                    "route": "clarify",
+                }
+            if rel_spice == "same":
+                min_spice, max_spice = ref_spice, ref_spice
+            elif rel_spice == "more":
+                min_spice, max_spice = min(5, ref_spice + 1), None
+            elif rel_spice == "less":
+                min_spice, max_spice = None, max(0, ref_spice - 1)
         merged_allergens = sorted(
             set(state.get("session_allergens") or []) | set(new_allergens)
         )
@@ -351,8 +397,11 @@ def build_genie_graph(
         # "no minimum", "make it 30 minutes", "budget 500 tak") — 0 LLM calls!
         spice_updated = min_spice is not None or max_spice is not None
         if (
-            min_updated or budget_updated or eta_updated or spice_updated
-        ) and is_cap_only_update(text):
+            (min_updated or budget_updated or eta_updated or spice_updated)
+            and not excluded_terms
+            and rel_spice is None
+            and is_cap_only_update(text)
+        ):
             cap_kind = (
                 "range"
                 if (min_updated and budget_updated)
@@ -506,6 +555,9 @@ def build_genie_graph(
             "max_eta_min": merged_eta,
             "min_spice": min_spice,
             "max_spice": max_spice,
+            "ref_spice": ref_spice,
+            "excluded_terms": excluded_terms,
+            "turn_options_emitted": False,
             "is_sweet_req": False,
             "is_spiciest_req": False,
             "last_options": last_options,
@@ -810,6 +862,12 @@ def build_genie_graph(
         # (never restaurant-name-only matches like "Biryani Express 93" street food).
         locked_opts: list[dict[str, Any]] = []
         filtered_payload: dict[str, Any] = {"restaurants": []}
+        excl_terms = [t.lower() for t in (state.get("excluded_terms") or [])]
+
+        def _is_dish_excluded(d_name: str) -> bool:
+            dl = (d_name or "").lower()
+            return any(ex in dl for ex in excl_terms)
+
         if not is_err and (payload.get("restaurants") or []):
             t_low = val.lower()
             filtered_rests: list[dict[str, Any]] = []
@@ -818,7 +876,8 @@ def build_genie_graph(
                 dishes = [
                     d
                     for d in (r.get("matching_dishes") or [])
-                    if c_match or t_low in str(d.get("name") or "").lower()
+                    if (c_match or t_low in str(d.get("name") or "").lower())
+                    and not _is_dish_excluded(str(d.get("name") or ""))
                 ]
                 if dishes:
                     filtered_rests.append({**r, "matching_dishes": dishes})
@@ -1017,6 +1076,10 @@ def build_genie_graph(
             }
         )
 
+        new_ref_sp = state.get("ref_spice")
+        if locked_opts and locked_opts[0].get("spice_level") is not None:
+            new_ref_sp = int(locked_opts[0]["spice_level"])
+
         return {
             "messages": msgs,
             "tool_trace": trace,
@@ -1026,6 +1089,8 @@ def build_genie_graph(
             "last_search": saved_last_search,
             "candidate_options": locked_opts or list(state.get("candidate_options") or []),
             "options_locked": bool(locked_opts),
+            "turn_options_emitted": bool(locked_opts),
+            "ref_spice": new_ref_sp,
             "route": "agent_llm",
         }
 
@@ -1986,6 +2051,52 @@ def build_genie_graph(
                 }
             reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
+        # Consistency guard: every dish named in the final reply must appear among the
+        # option cards emitted THIS turn. Never reuse stale prior-turn cards under a new reply.
+        turn_trace = list(state.get("tool_trace") or [])
+        excl_l = [t.lower() for t in (state.get("excluded_terms") or [])]
+        search_entries = [
+            e for e in turn_trace
+            if e.get("tool") in {"search_restaurants", "get_menu"} and not e.get("is_error")
+        ]
+        new_ref_spice = state.get("ref_spice")
+        if search_entries:
+            turn_opts: list[dict[str, Any]] = []
+            seen_dids: set[str] = set()
+            for e in search_entries:
+                extracted_e = extract_options_from_tool_result(
+                    str(e["tool"]), e.get("result") or {}, max_options=25
+                )
+                for o in extracted_e:
+                    did = str(o.get("dish_id") or "")
+                    if not did or did in seen_dids:
+                        continue
+                    if any(ex in str(o.get("name") or "").lower() for ex in excl_l):
+                        continue
+                    seen_dids.add(did)
+                    turn_opts.append(o)
+
+            reply_l = reply.lower()
+            mentioned_in_reply = [
+                o for o in turn_opts
+                if str(o.get("name") or "").lower() in reply_l
+            ]
+            current_ids = (
+                {str(o.get("dish_id")) for o in final_last_options}
+                if state.get("turn_options_emitted", False)
+                else set()
+            )
+            mismatch = any(str(o.get("dish_id")) not in current_ids for o in mentioned_in_reply)
+            if mismatch and mentioned_in_reply:
+                final_last_options = mentioned_in_reply[:5]
+                await _emit("options", {"options": final_last_options})
+            elif not state.get("turn_options_emitted", False) and turn_opts:
+                final_last_options = turn_opts[:5]
+                await _emit("options", {"options": final_last_options})
+
+            if final_last_options and final_last_options[0].get("spice_level") is not None:
+                new_ref_spice = int(final_last_options[0]["spice_level"])
+
         await _emit("token", {"text": reply})
         return {
             "messages": msgs,
@@ -1998,6 +2109,7 @@ def build_genie_graph(
             "hallucinated_entities": hallucinated,
             "hallucinated_violations": violations,
             "last_options": final_last_options,
+            "ref_spice": new_ref_spice,
             "final_reply": reply,
             "route": "done",
         }
@@ -2214,6 +2326,7 @@ def build_genie_graph(
                         s_eta = state.get("max_eta_min")
                         s_min_sp = state.get("min_spice")
                         s_max_sp = state.get("max_spice")
+                        excl_t = [t.lower() for t in (state.get("excluded_terms") or [])]
                         filtered_opts = [
                             o
                             for o in extracted
@@ -2234,12 +2347,20 @@ def build_genie_graph(
                                 or o.get("spice_level") is None
                                 or int(o.get("spice_level") or 0) <= int(s_max_sp)
                             )
+                            and not any(ex in str(o.get("name") or "").lower() for ex in excl_t)
                         ]
                         if filtered_opts:
+                            new_ref = (
+                                int(filtered_opts[0]["spice_level"])
+                                if filtered_opts[0].get("spice_level") is not None
+                                else state.get("ref_spice")
+                            )
                             state = {
                                 **state,
                                 "last_options": filtered_opts,
                                 "candidate_options": filtered_opts,
+                                "turn_options_emitted": True,
+                                "ref_spice": new_ref,
                             }
                             await _emit("options", {"options": filtered_opts})
                 elif tc.name == "get_menu":
@@ -2430,6 +2551,8 @@ def build_genie_graph(
             "pending_tool_calls": [],
             "auto_alt_fetched": bool(state.get("auto_alt_fetched", False)),
             "alternatives_only": bool(state.get("alternatives_only", False)),
+            "turn_options_emitted": bool(state.get("turn_options_emitted", False)),
+            "ref_spice": state.get("ref_spice"),
             "not_found_label": state.get("not_found_label"),
             "route": "agent_llm",
         }

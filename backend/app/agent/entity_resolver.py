@@ -155,6 +155,54 @@ def _normalize_text_for_match(text: str) -> str:
     return " ".join(tokens)
 
 
+_NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:other\s+than|except(?:\s+for)?|instead\s+of|not|no|without|excluding)\s+"
+    r"(?:a\s+|an\s+|the\s+|any\s+)?([a-z][a-z\s]{1,28}?)"
+    r"(?=\s*(?:,|;|\.|and\b|or\b|but\b|with\b|under\b|above\b|below\b|in\b|for\b|at\b|"
+    r"same\b|spicy\b|mild\b|dish\b|option|$))",
+    re.IGNORECASE,
+)
+_NEGATION_HINGLISH_RE = re.compile(
+    r"\b([a-z][a-z\s]{1,24}?)\s+"
+    r"(?:ke\s+alawa|ke\s+bina|ko\s+chhod\s+ke|chhod\s+ke|chhodke|nahi|nahin)\b",
+    re.IGNORECASE,
+)
+_NON_DISH_NEGATION_WORDS: frozenset[str] = frozenset(
+    {
+        "peanut", "peanuts", "dairy", "milk", "gluten", "soy", "soya", "egg", "eggs",
+        "shellfish", "nut", "nuts", "tree", "spice", "spicy", "budget", "limit",
+        "minimum", "min", "time", "eta", "sugar", "salt", "oil", "veg", "nonveg",
+        "that", "this", "it", "any", "more", "less", "same", "something", "anything",
+    }
+)
+
+
+def extract_excluded_terms(text: str) -> list[str]:
+    """Extract turn-level excluded dish terms from English/Hinglish negations.
+
+    Supports: 'other than X', 'except X', 'not X', 'no X', 'instead of X', 'without X',
+    and Hinglish 'X ke alawa', 'X nahi', 'X ko chhod ke'.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for pat in (_NEGATION_PREFIX_RE, _NEGATION_HINGLISH_RE):
+        for m in pat.finditer(raw):
+            phrase = _normalize_text_for_match(m.group(1))
+            if not phrase:
+                continue
+            words = [w for w in phrase.split() if w not in _NON_DISH_NEGATION_WORDS]
+            if not words:
+                continue
+            term = " ".join(words[-2:]) if len(words) >= 2 else words[0]
+            if term not in seen and term not in _SOFT_AND_FILTER_WORDS:
+                seen.add(term)
+                found.append(term)
+    return found
+
+
 def extract_hard_terms(user_text: str) -> list[HardTerm]:
     """Extract concrete restaurant, cuisine, and catalog dish terms from user text."""
     text = (user_text or "").strip()
@@ -168,8 +216,15 @@ def extract_hard_terms(user_text: str) -> list[HardTerm]:
         return []
     terms: list[HardTerm] = []
     seen: set[tuple[str, str]] = set()
+    excluded = set(extract_excluded_terms(text))
+
+    def _is_excluded(val: str) -> bool:
+        nv = _normalize_text_for_match(val)
+        return any(ex == nv or ex in nv.split() or ex in nv for ex in excluded)
 
     def _add(kind: Literal["restaurant", "cuisine", "dish"], value: str, label: str) -> None:
+        if kind == "dish" and _is_excluded(value):
+            return
         key = (kind, value.lower())
         if key not in seen:
             seen.add(key)

@@ -93,9 +93,11 @@ def _load_session_context(
     min_price: int | None = None
     budget_cap: int | None = None
     max_eta_min: int | None = None
+    ref_spice: int | None = None
     seen_min_price = False
     seen_budget = False
     seen_eta = False
+    seen_ref_spice = False
     session_allergens: list[str] = []
     for m in reversed(msgs):
         cj = m.constraints_json or {}
@@ -118,6 +120,9 @@ def _load_session_context(
         if not seen_eta and "max_eta_min" in cj:
             max_eta_min = cj["max_eta_min"]
             seen_eta = True
+        if not seen_ref_spice and "ref_spice" in cj:
+            ref_spice = cj["ref_spice"]
+            seen_ref_spice = True
         if not session_allergens and cj.get("session_allergens"):
             session_allergens = list(cj["session_allergens"])
     return (
@@ -130,6 +135,7 @@ def _load_session_context(
         max_eta_min,
         last_search,
         min_price,
+        ref_spice,
     )
 
 
@@ -150,6 +156,7 @@ def get_chat_history(
         persisted_max_eta,
         _,
         persisted_min_price,
+        _,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.build_cart_response(
         db, profile, cart_service.get_or_create_cart(db, user.id)
@@ -270,6 +277,7 @@ async def chat_stream(
         persisted_max_eta,
         persisted_last_search,
         persisted_min_price,
+        persisted_ref_spice,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.view_cart(db, profile)
 
@@ -329,6 +337,7 @@ async def chat_stream(
         "requested_confirmation_id": payload.confirmation_id,
         "last_options": last_options,
         "last_search": persisted_last_search,
+        "ref_spice": persisted_ref_spice,
         "tool_trace": [],
     }
 
@@ -384,6 +393,7 @@ async def chat_stream(
                             "min_price": final_state.get("min_price"),
                             "budget_cap": final_state.get("budget_cap"),
                             "max_eta_min": final_state.get("max_eta_min"),
+                            "ref_spice": final_state.get("ref_spice"),
                             "hallucinated_entities": hallucinated_entities,
                             "hallucinated_violations": hallucinated_violations,
                         },

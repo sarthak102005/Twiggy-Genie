@@ -346,10 +346,46 @@ def is_sweet_request(text: str) -> bool:
     return bool(_SWEET_REQ_RE.search(text or ""))
 
 
+_MILDLY_SPICY_RE = re.compile(
+    r"\b(?:mildly\s+spicy|slightly\s+spicy|medium\s+spicy|moderately\s+spicy|"
+    r"medium\s+spice|thoda\s+teekha|thoda\s+tikha)\b",
+    re.IGNORECASE,
+)
+_REL_SAME_SPICE_RE = re.compile(
+    r"\b(?:same\s+spice(?:\s+level)?|same\s+level|as\s+spicy|utna\s+hi\s+teekha|utna\s+hi\s+tikha)\b",
+    re.IGNORECASE,
+)
+_REL_MORE_SPICE_RE = re.compile(
+    r"\b(?:more\s+spicy|spicier|hotter|thoda\s+aur\s+teekha|aur\s+teekha|aur\s+tikha|"
+    r"thoda\s+aur\s+tikha)\b",
+    re.IGNORECASE,
+)
+_REL_LESS_SPICE_RE = re.compile(
+    r"\b(?:less\s+spicy|milder|kam\s+teekha|kam\s+tikha)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_relative_spice(text: str) -> str | None:
+    """Return 'same', 'more', 'less', or None for relative spice phrases."""
+    s = (text or "").strip()
+    if not s or is_sweet_request(s):
+        return None
+    if _REL_SAME_SPICE_RE.search(s):
+        return "same"
+    if _REL_MORE_SPICE_RE.search(s):
+        return "more"
+    if _REL_LESS_SPICE_RE.search(s):
+        return "less"
+    return None
+
+
 def extract_spice_constraints(text: str) -> tuple[int | None, int | None]:
     """Map spice words deterministically (ignoring spice filters on sweet requests)."""
     if is_sweet_request(text):
         return None, None
+    if _MILDLY_SPICY_RE.search(text):
+        return 2, 3
     if _MILD_RE.search(text):
         return None, 1
     if _VERY_SPICY_RE.search(text):

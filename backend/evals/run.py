@@ -196,6 +196,25 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "follow_up": "swap the biryani for something cheaper",
             "expect": {"diet_ok": True},
         },
+        {
+            "id": "adv_rel_spice_other_than_dosa",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "mildly spicy dish",
+            "follow_up": "same spice level other than dosa",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_negation_no_dosa",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "no dosa, something spicy",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_negation_except_paneer",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "veg dish except paneer",
+            "expect": {"diet_ok": True},
+        },
     ]
 
 

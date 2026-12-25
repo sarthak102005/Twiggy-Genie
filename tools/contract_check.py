@@ -142,16 +142,19 @@ async def _run_checks(base_url: str) -> int:
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
 
-                # 2. List tools & verify schemas
+                # 2. List tools & verify exact set with no duplicates and schemas
                 listed = await session.list_tools()
                 tools = list(listed.tools)
-                names = {t.name for t in tools}
-                all_present = EXPECTED_TOOLS.issubset(names) and len(tools) == len(EXPECTED_TOOLS)
+                raw_names = [t.name for t in tools]
+                names = set(raw_names)
+                sorted_names = sorted(raw_names)
+                dup_count = len(raw_names) - len(names)
+                exact_match = names == EXPECTED_TOOLS and dup_count == 0
                 _record(
                     results,
                     "mcp_list_8_tools",
-                    all_present,
-                    f"count={len(tools)} names={sorted(names)}",
+                    exact_match,
+                    f"count={len(raw_names)} duplicates={dup_count} tools={sorted_names}",
                 )
 
                 missing_in = [

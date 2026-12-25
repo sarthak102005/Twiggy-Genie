@@ -54,8 +54,12 @@ export const api = {
   createMcpToken: () => req<{ token: string }>("/api/me/mcp-token", { method: "POST" }),
   revokeMcpTokens: () => req<{ revoked: number }>("/api/me/mcp-token", { method: "DELETE" }),
   getCart: () => req<CartData>("/api/cart"),
-  mutateCart: (body: { dish_id: string; quantity: number; mode?: "add" | "set" }) =>
-    req<CartData>("/api/cart", { method: "POST", body: JSON.stringify(body) }),
+  mutateCart: (body: {
+    dish_id: string;
+    quantity: number;
+    mode?: "add" | "set";
+    replace_cart?: boolean;
+  }) => req<CartData>("/api/cart", { method: "POST", body: JSON.stringify(body) }),
   previewOrder: (acknowledgeHighValue = false) =>
     req<PreviewData>("/api/cart/preview", {
       method: "POST",

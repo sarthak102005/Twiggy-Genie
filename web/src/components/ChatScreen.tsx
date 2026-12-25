@@ -157,6 +157,12 @@ export function ChatScreen({
   const [sessionMaxEta, setSessionMaxEta] = useState<number | null>(null);
   const [confirmNewOrder, setConfirmNewOrder] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [reorderingId, setReorderingId] = useState<string | null>(null);
+  const [usualOrder, setUsualOrder] = useState<{
+    orderId: string;
+    restaurantName: string;
+    summary: string;
+  } | null>(null);
   // Browser-only voice ordering (Web Speech API) — kept strictly unchanged
   const [voiceSupported] = useState(() => getSpeechRecognitionCtor() !== null);
   const [listening, setListening] = useState(false);
@@ -233,7 +239,104 @@ export function ChatScreen({
         );
       })
       .catch(() => undefined);
+
+    // Compute "Your usual" strictly from /api/orders (only shown when >= 2 past orders exist)
+    api
+      .listOrders()
+      .then(async (res) => {
+        const orders = res.orders ?? [];
+        if (orders.length < 2) {
+          setUsualOrder(null);
+          return;
+        }
+        const recent = orders.slice(0, 10);
+        const details = await Promise.all(
+          recent.map((o) => api.getOrder(o.order_id).catch(() => null)),
+        );
+        const counts = new Map<
+          string,
+          { count: number; orderId: string; restaurantName: string; summary: string }
+        >();
+        for (const d of details) {
+          if (!d || !d.items || d.items.length === 0) continue;
+          const sig = `${d.restaurant_id}|${d.items
+            .map((it) => `${it.dish_id}:${it.quantity}`)
+            .sort()
+            .join(",")}`;
+          const prev = counts.get(sig);
+          if (prev) {
+            prev.count += 1;
+          } else {
+            const first = d.items[0].name;
+            const extra = d.items.length > 1 ? ` +${d.items.length - 1}` : "";
+            counts.set(sig, {
+              count: 1,
+              orderId: d.order_id,
+              restaurantName: d.restaurant_name,
+              summary: `${first}${extra}`,
+            });
+          }
+        }
+        const best = [...counts.values()].sort((a, b) => b.count - a.count)[0];
+        if (best) {
+          setUsualOrder({
+            orderId: best.orderId,
+            restaurantName: best.restaurantName,
+            summary: best.summary,
+          });
+        }
+      })
+      .catch(() => undefined);
   }, []);
+
+  /** Reorder a past order through existing cart + preview endpoints (keeps valid items on partial error). */
+  const handleReorder = async (orderId: string) => {
+    setReorderingId(orderId);
+    setCartError(null);
+    setChatError(null);
+    setHighValueTotal(null);
+    setPreview(null);
+    const errors: string[] = [];
+    let latestCart: CartData | null = null;
+    try {
+      const detail = await api.getOrder(orderId);
+      let replacedOnce = false;
+      for (let i = 0; i < detail.items.length; i += 1) {
+        const it = detail.items[i];
+        try {
+          latestCart = await api.mutateCart({
+            dish_id: it.dish_id,
+            quantity: it.quantity,
+            mode: "add",
+            replace_cart: !replacedOnce,
+          });
+          replacedOnce = true;
+          setCart(latestCart);
+        } catch (err) {
+          errors.push(`${it.name}: ${formatFriendlyError(err)}`);
+        }
+      }
+      if (latestCart && latestCart.items.length > 0) {
+        try {
+          const freshPreview = await api.previewOrder(false);
+          setPreview(freshPreview);
+        } catch (pErr) {
+          if (pErr instanceof ApiError && pErr.code === "HIGH_VALUE_ACK_REQUIRED") {
+            setHighValueTotal(latestCart.total);
+          } else {
+            errors.push(formatFriendlyError(pErr));
+          }
+        }
+      }
+      if (errors.length > 0) {
+        setCartError(errors.join(" "));
+      }
+    } catch (err) {
+      setCartError(formatFriendlyError(err));
+    } finally {
+      setReorderingId(null);
+    }
+  };
 
   const performReset = async (clearCart: boolean) => {
     setResetting(true);
@@ -648,7 +751,11 @@ export function ChatScreen({
           )}
         </div>
         <div className="flex-1 overflow-y-auto pr-0.5">
-          <OrdersScreen compact />
+          <OrdersScreen
+            compact
+            onReorder={(id) => void handleReorder(id)}
+            reorderingId={reorderingId}
+          />
         </div>
       </aside>
 
@@ -747,6 +854,18 @@ export function ChatScreen({
                 </span>
               </h1>
               <div className="flex flex-wrap justify-center gap-2 pt-1">
+                {usualOrder && (
+                  <button
+                    type="button"
+                    disabled={reorderingId !== null}
+                    onClick={() => void handleReorder(usualOrder.orderId)}
+                    className="inline-flex items-center rounded-full border border-charcoal bg-charcoal text-white px-4 py-2 text-xs font-semibold hover:bg-charcoal-soft transition disabled:opacity-50"
+                  >
+                    {reorderingId === usualOrder.orderId
+                      ? "Loading your usual..."
+                      : `Your usual: ${usualOrder.summary} · ${usualOrder.restaurantName}`}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setInput("spicy veg dish under 300")}

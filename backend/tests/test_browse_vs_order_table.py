@@ -35,6 +35,16 @@ _TABLE_CASES: list[tuple[str, bool]] = [
     ("replace cart with dosa", False),
     ("order from Spice House 7", False),
     ("kuch spicy veg order karo", False),
+    # Two-tier browse precedence cases
+    ("get me any dessert", False),
+    ("I want any biryani", False),
+    ("order whatever you recommend", False),
+    ("order from Spice House 7, whatever they recommend", False),
+    ("any dessert?", True),
+    ("recommend something spicy", True),
+    ("show me any paneer options", True),
+    ("get me paneer options", True),
+    ("any good biryani ideas", True),
 ]
 
 
@@ -236,3 +246,43 @@ def test_deterministic_paths_bypass_browse_gate() -> None:
         )
     )
     assert any(n == "add_to_cart" and a.get("replace_cart") is True for n, a in calls)
+
+
+def test_intent_6_order_spice_house_7_hits_not_found_with_no_add() -> None:
+    calls: list[str] = []
+
+    class _Mcp:
+        async def get_safe_tools_for_llm(self) -> list[dict[str, Any]]:
+            return []
+
+        async def call_tool(self, name: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+            calls.append(name)
+            return False, {"restaurants": []}
+
+    class _NoLLM:
+        async def complete(self, **kwargs: Any) -> Any:
+            raise AssertionError("Should terminate in not_found without LLM")
+
+    async def emit(ev: str, data: dict[str, Any]) -> None:
+        return None
+
+    graph = build_genie_graph(mcp_client=_Mcp(), llm_router=_NoLLM(), emit=emit)  # type: ignore[arg-type]
+    out = asyncio.run(
+        graph.ainvoke(
+            {
+                "user_text": "order from Spice House 7, whatever they recommend",
+                "confirm_pressed": False,
+                "diet": "veg",
+                "city": "Delhi",
+                "profile_allergens": [],
+                "session_allergens": [],
+                "cart": {"items": [], "total": 0},
+                "last_options": [],
+                "tool_trace": [],
+            }
+        )
+    )
+    assert out.get("alternatives_only") is True
+    assert "add_to_cart" not in calls
+    assert "preview_order" not in calls
+    assert "spice house 7" in str(out.get("final_reply") or "").lower()

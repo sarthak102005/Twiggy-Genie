@@ -288,24 +288,30 @@ _ORDER_INTENT_RE = re.compile(
     r"|\b\S+\s+from\s+\S+\b",
     re.IGNORECASE,
 )
-_BROWSE_INTENT_RE = re.compile(
-    r"\b(?:options?|show|suggest|recommend|what'?s\s+available|whats\s+available|"
+_STRONG_BROWSE_RE = re.compile(
+    r"\b(?:options?|show|suggest|what'?s\s+available|whats\s+available|"
     r"what\s+[^.?!]{0,30}\bdo\s+you\s+have|"
-    r"available|any|ideas?|kya\s+hai|dikhao|dikhado|batao|bataao|browse|list|menu)\b",
+    r"kya\s+hai|dikhao|dikhado|batao|bataao)\b",
+    re.IGNORECASE,
+)
+_WEAK_BROWSE_RE = re.compile(
+    r"\b(?:any|recommend|ideas?|whatever|available|browse|list|menu)\b",
     re.IGNORECASE,
 )
 
 
 def is_browse_only_intent(text: str) -> bool:
-    """Classify BROWSE vs ORDER using explicit rules only (no word-count heuristic).
+    """Classify BROWSE vs ORDER using explicit two-tier rules (no word-count heuristic).
 
-    - Deterministic picks (card clicks `add D...`, ordinals, bare numbers), referent edits,
-      swap/replace/clear/switch/cancel/confirm, and Hinglish order verbs -> False (ORDER).
-    - Explicit browse words (`options`, `show`, `suggest`, `recommend`, `what's available`,
-      `any`, `ideas`, `kya hai`, `dikhao`, `batao`) win regardless of length -> True (BROWSE).
-    - Explicit order wording (`order`, `get me`, `I want`, `add`, `buy`, `book`, `X please`,
-      quantities, `for two/three/N`, `X from Y`) -> False (ORDER).
-    - Anything with no order wording defaults to True (BROWSE / cards-first).
+    1. Deterministic picks (card clicks `add D...`, ordinals, bare numbers), referent edits,
+       and Hinglish order verbs -> False (ORDER).
+    2. STRONG browse (`options`, `show`, `suggest`, `what ... do you have`, `dikhao`,
+       `kya hai`, `batao`) wins over order wording -> True (BROWSE).
+    3. Strong ORDER wording (`order`, `get me`, `I want`, `add`, `buy`, `book`, `X please`,
+       quantities, `for two/three/N`, `X from Y`, swap/replace/clear) beats weak browse
+       -> False (ORDER).
+    4. WEAK browse (`any`, `recommend`, `ideas`, `whatever`) or no order wording
+       -> True (BROWSE / cards-first).
     """
     cleaned = (text or "").strip()
     if not cleaned:
@@ -316,10 +322,12 @@ def is_browse_only_intent(text: str) -> bool:
         return False
     if _HINGLISH_ORDER_RE.search(cleaned):
         return False
-    if _BROWSE_INTENT_RE.search(cleaned):
+    if _STRONG_BROWSE_RE.search(cleaned):
         return True
     if _ORDER_INTENT_RE.search(cleaned):
         return False
+    if _WEAK_BROWSE_RE.search(cleaned):
+        return True
     return True
 
 

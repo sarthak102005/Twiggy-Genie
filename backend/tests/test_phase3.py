@@ -154,7 +154,7 @@ def test_gate_confirms_yes_and_voids_on_edit() -> None:
     assert fake_mcp.called[0] == ("place_order", {"confirmation_id": "abc123"})
     assert state_yes["pending_preview"] is None
 
-    # Case 2: "yes but make it two" -> voids preview, does NOT place order, goes to LLM
+    # Case 2: "yes but make it two" -> voids preview, never places order, edits qty in code
     fake_mcp.called.clear()
     state_edit = asyncio.run(
         graph.ainvoke(
@@ -173,7 +173,11 @@ def test_gate_confirms_yes_and_voids_on_edit() -> None:
     )
     assert all(name != "place_order" for name, _ in fake_mcp.called)
     assert state_edit["pending_preview"] is None
-    assert fake_llm.calls == 1
+    assert fake_llm.calls == 0
+    assert any(
+        name == "add_to_cart" and args.get("mode") == "set" and args.get("quantity") == 2
+        for name, args in fake_mcp.called
+    )
     assert "place_order" not in fake_llm.seen_tools
     # Privacy check: never send email/address/tokens
     joined = " ".join(str(m.get("content", "")) for m in fake_llm.seen_messages)

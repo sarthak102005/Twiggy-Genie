@@ -72,6 +72,8 @@ from app.agent.options_gate import (
     load_catalog_index,
     normalize_dish_name,
 )
+from app.agent.quantity_edit import extract_quantity_edit
+from app.agent.restaurant_menu import extract_restaurant_browse
 from app.agent.swap import (
     extract_swap_request,
     rank_swap_candidates,
@@ -134,6 +136,8 @@ class AgentState(TypedDict, total=False):
     initial_cart_version: int
     swap_request: dict[str, Any] | None
     replace_cart_req: dict[str, Any] | None
+    quantity_edit_req: dict[str, Any] | None
+    restaurant_browse_target: dict[str, Any] | None
     # Grounding tracking (for eval metrics)
     hallucinated_entities: int
     hallucinated_violations: list[str]
@@ -599,6 +603,54 @@ def build_genie_graph(
                 "hallucinated_entities": 0,
                 "hallucinated_violations": [],
                 "route": "replace_cart",
+            }
+
+        # Deterministic quantity edit ("make it 2", "add 2 more", "one more", "double it",
+        # "make the paneer 3", "make it 0") MUST run BEFORE option picking and the model!
+        qty_edit = extract_quantity_edit(text, has_cart=bool(cart.get("items")))
+        if qty_edit is not None:
+            return {
+                "pending_preview": None,
+                "shown_confirmation_id": None,
+                "session_allergens": merged_allergens,
+                "locked_session_allergens": merged_locked,
+                "soft_session_allergens": merged_soft,
+                "min_price": merged_min_price,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "last_options": last_options,
+                "pending_replace_dish_id": None,
+                "quantity_edit_req": {
+                    "op": qty_edit.op,
+                    "value": qty_edit.value,
+                    "target_term": qty_edit.target_term,
+                },
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "route": "quantity_edit",
+            }
+
+        # Deterministic restaurant-menu browse ("show me Tadka Cafe 73", "menu of X",
+        # "X menu", "what does X have", "items from X", "X ka menu", bare "X").
+        # Explicit "<dish> from <restaurant>" returns None and stays an ORDER.
+        rest_browse = extract_restaurant_browse(text)
+        if rest_browse is not None:
+            return {
+                "pending_preview": pending,
+                "session_allergens": merged_allergens,
+                "locked_session_allergens": merged_locked,
+                "soft_session_allergens": merged_soft,
+                "min_price": merged_min_price,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "min_spice": min_spice,
+                "max_spice": max_spice,
+                "browse_only": True,
+                "pending_replace_dish_id": None,
+                "restaurant_browse_target": rest_browse,
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "route": "restaurant_menu",
             }
 
         # Deterministic option pick resolution (ordinal, dish_id, or exact name) — 0 LLM calls!
@@ -1501,6 +1553,233 @@ def build_genie_graph(
             "final_reply": reply,
             "tool_trace": trace,
             "item_swap_req": None,
+        }
+
+    async def quantity_edit_node(state: AgentState) -> dict[str, Any]:
+        """Deterministic cart quantity edit using mode='set' (0 LLM calls)."""
+        req = state.get("quantity_edit_req") or {}
+        op = str(req.get("op") or "set")
+        val = req.get("value")
+        target_t = str(req.get("target_term") or "").strip()
+        cart = state.get("cart") or {}
+        items = list(cart.get("items") or [])
+        trace = list(state.get("tool_trace") or [])
+        if not items:
+            reply = "Your cart is empty — which dish would you like me to add?"
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "quantity_edit_req": None, "tool_trace": trace}
+
+        # Resolve target line
+        target_it: dict[str, Any] | None = None
+        if target_t:
+            nt = normalize_dish_name(target_t)
+            matches = [
+                it for it in items
+                if nt and nt in normalize_dish_name(str(it.get("name") or ""))
+            ]
+            if len(matches) == 1:
+                target_it = matches[0]
+            elif len(matches) > 1:
+                names = ", ".join(f"{it.get('name')} (x{it.get('quantity')})" for it in matches)
+                reply = f"Which item did you want to update: {names}?"
+                await _emit("token", {"text": reply})
+                return {"final_reply": reply, "quantity_edit_req": None, "tool_trace": trace}
+            else:
+                names = ", ".join(f"{it.get('name')} (x{it.get('quantity')})" for it in items)
+                reply = f"I didn't find {target_t} in your cart. Your cart has: {names}."
+                await _emit("token", {"text": reply})
+                return {"final_reply": reply, "quantity_edit_req": None, "tool_trace": trace}
+        elif len(items) == 1:
+            target_it = items[0]
+        else:
+            names = ", ".join(f"{it.get('name')} (x{it.get('quantity')})" for it in items)
+            reply = f"Which item should I update? Your cart has: {names}."
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "quantity_edit_req": None, "tool_trace": trace}
+
+        cur_qty = int(target_it.get("quantity") or 1)
+        dish_id = str(target_it.get("dish_id") or "")
+        dish_name = str(target_it.get("name") or dish_id)
+        if op == "remove":
+            new_qty = 0
+        elif op == "double":
+            new_qty = cur_qty * 2
+        elif op == "add":
+            new_qty = cur_qty + int(val or 1)
+        else:
+            new_qty = int(val if val is not None else cur_qty)
+
+        if new_qty > 20:
+            reply = (
+                f"Quantity can be between 1 and 20 per dish — can't set {dish_name} to {new_qty}."
+            )
+            await _emit("error", {"code": "INVALID_INPUT", "message": reply})
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "quantity_edit_req": None, "tool_trace": trace}
+
+        add_args: dict[str, Any] = {"dish_id": dish_id, "quantity": new_qty, "mode": "set"}
+        locked_only = list(state.get("locked_session_allergens") or [])
+        if locked_only:
+            add_args["exclude_allergens"] = locked_only
+        if state.get("budget_cap") is not None:
+            add_args["budget_cap"] = state["budget_cap"]
+
+        await _emit("tool_start", {"tool": "add_to_cart", "arguments": add_args})
+        is_err, cart_data = await mcp_client.call_tool("add_to_cart", add_args)
+        await _emit("tool_result", {"tool": "add_to_cart", "is_error": is_err, "result": cart_data})
+        trace.append(
+            {"tool": "add_to_cart", "arguments": add_args, "is_error": is_err, "result": cart_data}
+        )
+        if is_err:
+            code = str(cart_data.get("code", "ERROR"))
+            friendly = customer_message_for_code(code, str(cart_data.get("message", "")))
+            reply = f"Couldn't update {dish_name}: {friendly}"
+            await _emit("error", {"code": code, "message": friendly})
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "quantity_edit_req": None, "tool_trace": trace}
+
+        await _emit("cart", cart_data)
+        if not (cart_data.get("items") or []):
+            reply = f"Removed {dish_name}. Your cart is now empty."
+            await _emit("token", {"text": reply})
+            return {
+                "cart": cart_data,
+                "pending_preview": None,
+                "shown_confirmation_id": None,
+                "final_reply": reply,
+                "quantity_edit_req": None,
+                "tool_trace": trace,
+            }
+
+        await _emit("tool_start", {"tool": "preview_order", "arguments": {}})
+        p_err, p_data = await mcp_client.call_tool("preview_order", {})
+        await _emit("tool_result", {"tool": "preview_order", "is_error": p_err, "result": p_data})
+        trace.append(
+            {"tool": "preview_order", "arguments": {}, "is_error": p_err, "result": p_data}
+        )
+        if p_err:
+            p_code = str(p_data.get("code", "ERROR"))
+            p_friendly = customer_message_for_code(p_code, str(p_data.get("message", "")))
+            reply = (
+                f"Removed {dish_name}." if new_qty == 0 else f"Updated {dish_name} to {new_qty}."
+            ) + f" {p_friendly}"
+            await _emit("error", {"code": p_code, "message": p_friendly})
+            await _emit("token", {"text": reply})
+            return {
+                "cart": cart_data,
+                "pending_preview": None,
+                "shown_confirmation_id": None,
+                "final_reply": reply,
+                "quantity_edit_req": None,
+                "tool_trace": trace,
+            }
+
+        await _emit("preview", p_data)
+        action = f"Removed {dish_name}." if new_qty == 0 else f"Updated {dish_name} to {new_qty}."
+        reply = (
+            f"{action} Total: ₹{p_data['total']} | ETA: {p_data['eta_minutes']} min. "
+            "Reply 'yes' or click Confirm to place your order."
+        )
+        await _emit("token", {"text": reply})
+        return {
+            "cart": cart_data,
+            "pending_preview": p_data,
+            "shown_confirmation_id": str(p_data.get("confirmation_id", "")),
+            "final_reply": reply,
+            "quantity_edit_req": None,
+            "tool_trace": trace,
+        }
+
+    async def restaurant_menu_node(state: AgentState) -> dict[str, Any]:
+        """Deterministic restaurant-menu browse (0 LLM calls, browse-only)."""
+        rest = state.get("restaurant_browse_target") or {}
+        rid = str(rest.get("id") or "")
+        rname = str(rest.get("name") or rid)
+        rcuisine = str(rest.get("cuisine") or "")
+        rcity = str(rest.get("city") or "")
+        user_city = str(state.get("city") or "Bengaluru")
+        trace = list(state.get("tool_trace") or [])
+
+        if rcity and rcity.strip().lower() != user_city.strip().lower():
+            reply = (
+                f"{rname} is in {rcity} and doesn't deliver to {user_city}. "
+                "Try a restaurant in your city."
+            )
+            await emit_options(_make_options_ctx(state, _emit), [])
+            await _emit("error", {"code": "OUT_OF_DELIVERY_AREA", "message": reply})
+            await _emit("token", {"text": reply})
+            return {
+                "final_reply": reply,
+                "last_options": [],
+                "candidate_options": [],
+                "browse_only": True,
+                "restaurant_browse_target": None,
+                "tool_trace": trace,
+            }
+
+        if rest.get("is_open") is False:
+            reply = f"{rname} is currently closed. Try another open restaurant in {user_city}."
+            await emit_options(_make_options_ctx(state, _emit), [])
+            await _emit("token", {"text": reply})
+            return {
+                "final_reply": reply,
+                "last_options": [],
+                "candidate_options": [],
+                "browse_only": True,
+                "restaurant_browse_target": None,
+                "tool_trace": trace,
+            }
+
+        menu_args: dict[str, Any] = {"restaurant_id": rid}
+        if state.get("session_allergens"):
+            menu_args["exclude_allergens"] = list(state["session_allergens"])
+        await _emit("tool_start", {"tool": "get_menu", "arguments": menu_args})
+        m_err, m_data = await mcp_client.call_tool("get_menu", menu_args)
+        await _emit("tool_result", {"tool": "get_menu", "is_error": m_err, "result": m_data})
+        trace.append(
+            {"tool": "get_menu", "arguments": menu_args, "is_error": m_err, "result": m_data}
+        )
+        if m_err:
+            code = str(m_data.get("code", "ERROR"))
+            friendly = customer_message_for_code(code, str(m_data.get("message", "")))
+            reply = f"Couldn't load the menu for {rname}: {friendly}"
+            await emit_options(_make_options_ctx(state, _emit), [])
+            await _emit("token", {"text": reply})
+            return {
+                "final_reply": reply,
+                "last_options": [],
+                "candidate_options": [],
+                "browse_only": True,
+                "restaurant_browse_target": None,
+                "tool_trace": trace,
+            }
+
+        extracted = extract_options_from_tool_result("get_menu", m_data, max_options=50)
+        extracted.sort(key=lambda o: (-float(o.get("rating") or 0.0), int(o.get("price") or 0)))
+        shown = await emit_options(
+            _make_options_ctx(state, _emit, candidate_pool=extracted, max_options=8),
+            extracted,
+        )
+        hidden = int(m_data.get("hidden_count") or 0)
+        rest_info = m_data.get("restaurant") or rest
+        eta = rest_info.get("eta_minutes") or (shown[0].get("eta_minutes") if shown else None)
+        eta_part = f", ~{eta} min" if eta is not None else ""
+        reply = f"Here's the menu at {rname} ({rcuisine}{eta_part})."
+        if hidden > 0:
+            reply += f" {hidden} dishes are hidden by your diet/allergen settings."
+        extra = max(0, len(extracted) - len(shown))
+        if extra > 0:
+            reply += f" {extra} more dishes are available."
+        await _emit("token", {"text": reply})
+        return {
+            "last_options": shown,
+            "candidate_options": shown,
+            "turn_options_emitted": True,
+            "options_locked": True,
+            "browse_only": True,
+            "restaurant_browse_target": None,
+            "final_reply": reply,
+            "tool_trace": trace,
         }
 
     async def prefetch_options_node(state: AgentState) -> dict[str, Any]:
@@ -3395,6 +3674,8 @@ def build_genie_graph(
         "clear_cart",
         "replace_cart",
         "item_swap",
+        "quantity_edit",
+        "restaurant_menu",
         "cap_update",
         "swap_item",
         "spiciest",
@@ -3410,6 +3691,8 @@ def build_genie_graph(
             "clear_cart",
         "replace_cart",
         "item_swap",
+        "quantity_edit",
+        "restaurant_menu",
             "cap_update",
             "swap_item",
             "spiciest",
@@ -3440,6 +3723,8 @@ def build_genie_graph(
     graph.add_node("clear_cart", clear_cart_node)
     graph.add_node("replace_cart", replace_cart_node)
     graph.add_node("item_swap", item_swap_node)
+    graph.add_node("quantity_edit", quantity_edit_node)
+    graph.add_node("restaurant_menu", restaurant_menu_node)
     graph.add_node("cap_update", cap_update_node)
     graph.add_node("swap_item", swap_item_node)
     graph.add_node("spiciest", spiciest_node)
@@ -3456,6 +3741,8 @@ def build_genie_graph(
     graph.add_edge("clear_cart", END)
     graph.add_edge("replace_cart", END)
     graph.add_edge("item_swap", END)
+    graph.add_edge("quantity_edit", END)
+    graph.add_edge("restaurant_menu", END)
     graph.add_edge("cap_update", END)
     graph.add_edge("swap_item", END)
     graph.add_edge("spiciest", END)

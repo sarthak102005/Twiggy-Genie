@@ -450,6 +450,10 @@ export function ChatScreen({
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, content: reply } : m)),
             );
+            if (reply.trim() === "Cart cleared.") {
+              setPreview(null);
+              setHighValueTotal(null);
+            }
           } else if (event === "tool_start") {
             trace.push({
               tool: String(data.tool ?? ""),
@@ -487,6 +491,10 @@ export function ChatScreen({
           } else if (event === "cart") {
             const nextCart = data as unknown as CartData;
             setCart(nextCart);
+            if (!Array.isArray(nextCart.items) || nextCart.items.length === 0) {
+              setPreview(null);
+              setHighValueTotal(null);
+            }
             if (Array.isArray(nextCart.excluded_allergens)) {
               setSessionAllergens(nextCart.excluded_allergens);
             }
@@ -1040,7 +1048,7 @@ export function ChatScreen({
           )}
 
           {/* Dark charcoal Order Preview Card with orange Confirm & place button */}
-          {(preview || (updatingCart && cart && cart.items.length > 0)) && (
+          {(preview || updatingCart) && cart && cart.items.length > 0 && (
             <div
               ref={previewCardRef}
               className={`lg:static sticky bottom-0 z-10 rounded-card bg-charcoal text-white p-5 shadow-soft space-y-3.5 ${
@@ -1126,7 +1134,14 @@ export function ChatScreen({
                   </button>
                   <button
                     type="button"
-                    disabled={streaming || updatingCart || !preview || highValueTotal !== null}
+                    disabled={
+                      streaming ||
+                      updatingCart ||
+                      !preview ||
+                      !cart ||
+                      cart.items.length === 0 ||
+                      highValueTotal !== null
+                    }
                     onClick={() =>
                       void send("", {
                         confirm: true,

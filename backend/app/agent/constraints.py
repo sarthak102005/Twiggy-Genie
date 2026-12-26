@@ -135,26 +135,6 @@ def is_strict_affirmative(text: str) -> bool:
     return cleaned in _STRICT_AFFIRMATIVES
 
 
-def extract_session_constraints(text: str) -> tuple[list[str], int | None]:
-    """Extract tighten-only allergen exclusions and hard budget cap from user text."""
-    lower = text.lower()
-    allergens: list[str] = []
-    for pattern, allergen in _ALLERGEN_PATTERNS:
-        if re.search(pattern, lower):
-            if allergen not in allergens:
-                allergens.append(allergen)
-
-    budget_cap: int | None = None
-    for pattern in _BUDGET_PATTERNS:
-        m = re.search(pattern, lower)
-        if m:
-            val = int(m.group(1))
-            if val > 0:
-                budget_cap = min(budget_cap, val) if budget_cap is not None else val
-
-    return sorted(allergens), budget_cap
-
-
 _ALLERGEN_CANON: tuple[tuple[str, str], ...] = (
     (r"\btree\s*nuts?\b|\bnuts?\b", "tree_nut"),
     (r"\bpeanuts?\b", "peanut"),
@@ -165,13 +145,24 @@ _ALLERGEN_CANON: tuple[tuple[str, str], ...] = (
     (r"\bshellfish\b", "shellfish"),
 )
 _ALLERGEN_TOKEN_GROUP = r"(?:tree\s*nuts?|peanuts?|dairy|milk|gluten|soy(?:a)?|eggs?|shellfish)"
-_INCLUDE_CLAUSE_RE = re.compile(
-    rf"\b(?:with|containing|contains|that\s+contain(?:s)?|has|have|jisme|isme|include(?:s|d)?)\s+"
-    rf"({_ALLERGEN_TOKEN_GROUP}(?:\s*(?:,|and|or)\s*{_ALLERGEN_TOKEN_GROUP})*)",
-    re.IGNORECASE,
-)
-_REMAINS_CLAUSE_RE = re.compile(
-    rf"\b(?:keep\s+)?({_ALLERGEN_TOKEN_GROUP})\s+(?:remains?|stays?|rahe|chahiye)\b",
+_NEG_LIST_GROUP = rf"{_ALLERGEN_TOKEN_GROUP}(?:\s*(?:,|and|or)\s*{_ALLERGEN_TOKEN_GROUP})*"
+# Coordinated English & Hinglish negation clauses (ALWAYS exclusions, NEVER inclusions).
+_NEGATED_ALLERGEN_CLAUSE_RE = re.compile(
+    rf"\b(?:"
+    rf"(?:don'?t|do\s+not|doesn'?t|does\s+not|won'?t|shouldn'?t|must\s+not|can'?t)\s+"
+    rf"(?:contain|contains|have|has|include|includes)\s+"
+    rf"|not\s+(?:containing|contain|with|having|including)\s+"
+    rf"|contains?\s+no\s+"
+    rf"|with\s+no\s+"
+    rf"|without\s+"
+    rf"|no\s+"
+    rf"|avoid\s+"
+    rf"|free\s+of\s+"
+    rf"|allergic\s+to\s+"
+    rf"|bina\s+"
+    rf")({_NEG_LIST_GROUP})\b"
+    rf"|\b({_ALLERGEN_TOKEN_GROUP})\s+(?:nahi|nhi|mat|free|ke\s+bina)\b"
+    rf"|\b({_ALLERGEN_TOKEN_GROUP})[- ]free\b",
     re.IGNORECASE,
 )
 
@@ -184,18 +175,55 @@ def _canon_allergens_in_span(span: str) -> list[str]:
     return found
 
 
+def extract_session_constraints(text: str) -> tuple[list[str], int | None]:
+    """Extract tighten-only allergen exclusions and hard budget cap from user text."""
+    lower = text.lower()
+    allergens: list[str] = []
+    for pattern, allergen in _ALLERGEN_PATTERNS:
+        if re.search(pattern, lower):
+            if allergen not in allergens:
+                allergens.append(allergen)
+    for m in _NEGATED_ALLERGEN_CLAUSE_RE.finditer(lower):
+        span = next((g for g in m.groups() if g), "")
+        for alg in _canon_allergens_in_span(span):
+            if alg not in allergens:
+                allergens.append(alg)
+
+    budget_cap: int | None = None
+    for pattern in _BUDGET_PATTERNS:
+        m = re.search(pattern, lower)
+        if m:
+            val = int(m.group(1))
+            if val > 0:
+                budget_cap = min(budget_cap, val) if budget_cap is not None else val
+
+    return sorted(allergens), budget_cap
+
+
+_INCLUDE_CLAUSE_RE = re.compile(
+    rf"\b(?:with|containing|contains|that\s+contain(?:s)?|contain|has|have|jisme|isme|"
+    rf"include(?:s|d)?)\s+({_ALLERGEN_TOKEN_GROUP}(?:\s*(?:,|and|or)\s*{_ALLERGEN_TOKEN_GROUP})*)",
+    re.IGNORECASE,
+)
+_REMAINS_CLAUSE_RE = re.compile(
+    rf"\b(?:keep\s+)?({_ALLERGEN_TOKEN_GROUP})\s+(?:remains?|stays?|rahe|chahiye)\b",
+    re.IGNORECASE,
+)
+
+
 def extract_included_allergens(text: str) -> tuple[list[str], Literal["all", "any"]]:
     """Parse 'must contain' allergens ('with / containing / that contain / has / jisme').
 
     Returns (sorted_allergens, mode) where mode is 'any' if joined by 'or', else 'all'.
-    Never treats negated clauses ('no soy', 'without dairy', 'soy-free') as inclusion.
+    Never treats negated clauses ('no soy', 'don't contain peanuts', 'doesn't have dairy',
+    'not containing gluten', 'bina dairy', 'gluten nahi') as inclusion.
     """
     lower = (text or "").lower()
     if not lower:
         return [], "all"
 
-    # Strip explicit exclusion phrases first so e.g. "without soy" never triggers "with soy".
-    scrubbed = lower
+    # Strip ALL explicit negation clauses first (including coordinated lists & Hinglish).
+    scrubbed = _NEGATED_ALLERGEN_CLAUSE_RE.sub(" ", lower)
     for pat, _ in _ALLERGEN_PATTERNS:
         scrubbed = re.sub(pat, " ", scrubbed)
 

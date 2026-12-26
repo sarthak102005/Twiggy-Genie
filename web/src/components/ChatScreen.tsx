@@ -151,6 +151,7 @@ export function ChatScreen({
   const [noLlmMode, setNoLlmMode] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [pendingSwitchLabel, setPendingSwitchLabel] = useState<string | null>(null);
   const [sessionAllergens, setSessionAllergens] = useState<string[]>([]);
   const [sessionMinPrice, setSessionMinPrice] = useState<number | null>(null);
   const [sessionBudgetCap, setSessionBudgetCap] = useState<number | null>(null);
@@ -422,6 +423,7 @@ export function ChatScreen({
     setHighlightConfirm(false);
     setChatError(null);
     setCartError(null);
+    setPendingSwitchLabel(null);
     setHighValueTotal(null);
     setStreaming(true);
     const userMsg: ChatMsg = {
@@ -523,6 +525,11 @@ export function ChatScreen({
               const m = raw.match(/₹(\d+)/);
               setHighValueTotal(m ? Number(m[1]) : (cart?.total ?? 2001));
             } else {
+              if (code === "DIFFERENT_RESTAURANT") {
+                const raw = String(data.message ?? "");
+                const m = raw.match(/Want to switch to (.+?)\?/i);
+                setPendingSwitchLabel(m ? `Switch to ${m[1]}` : "Switch restaurant");
+              }
               setChatError(friendly);
             }
           } else if (event === "done") {
@@ -1167,9 +1174,22 @@ export function ChatScreen({
           )}
 
           {(chatError || cartError) && (
-            <p role="alert" className="text-xs text-blocked bg-blocked-bg border border-blocked/20 rounded-2xl px-3.5 py-2.5 font-medium">
-              {cartError || chatError}
-            </p>
+            <div
+              role="alert"
+              className="text-xs text-blocked bg-blocked-bg border border-blocked/20 rounded-2xl px-3.5 py-2.5 font-medium space-y-2"
+            >
+              <p>{cartError || chatError}</p>
+              {pendingSwitchLabel && (
+                <button
+                  type="button"
+                  disabled={streaming}
+                  onClick={() => void send("replace cart")}
+                  className="inline-flex items-center rounded-full bg-action hover:bg-action-hover text-white px-3.5 py-1.5 text-[11px] font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-action disabled:opacity-50"
+                >
+                  {pendingSwitchLabel}
+                </button>
+              )}
+            </div>
           )}
           <div ref={endRef} />
         </div>
@@ -1180,14 +1200,34 @@ export function ChatScreen({
             aria-label="Active session constraints"
             className="px-4 pt-2.5 pb-1 bg-surface border-t border-line flex flex-wrap items-center gap-1.5"
           >
-            {sessionAllergens.map((a) => (
-              <span
-                key={a}
-                className="inline-flex items-center rounded-full bg-allergen-bg text-allergen px-2.5 py-0.5 text-[11px] font-semibold"
-              >
-                No {a.replace("_", " ")}
-              </span>
-            ))}
+            {sessionAllergens.map((a) => {
+              const label = a.replace("_", " ");
+              const isProfileLocked = profile.allergens.includes(a);
+              if (isProfileLocked) {
+                return (
+                  <span
+                    key={a}
+                    title="Locked by your profile"
+                    className="inline-flex items-center rounded-full bg-allergen-bg text-allergen px-2.5 py-0.5 text-[11px] font-semibold"
+                  >
+                    No {label}
+                  </span>
+                );
+              }
+              return (
+                <button
+                  key={a}
+                  type="button"
+                  disabled={streaming}
+                  aria-label={`Allow ${label}`}
+                  title={`Tap to allow ${label}`}
+                  onClick={() => void send(`allow ${label}`)}
+                  className="inline-flex items-center gap-1 rounded-full bg-allergen-bg text-allergen hover:opacity-80 px-2.5 py-0.5 text-[11px] font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-allergen disabled:opacity-50"
+                >
+                  No {label} ×
+                </button>
+              );
+            })}
             {priceChipLabel && <span className="stat-chip">{priceChipLabel}</span>}
             {sessionMaxEta != null && (
               <span className="stat-chip">

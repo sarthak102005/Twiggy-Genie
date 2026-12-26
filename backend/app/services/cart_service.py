@@ -239,10 +239,11 @@ def add_to_cart(
     if replacing_restaurant and not replace_cart:
         existing_rest = db.get(Restaurant, cart.restaurant_id) if cart.restaurant_id else None
         existing_name = existing_rest.name if existing_rest else "another restaurant"
+        existing_dish_name = existing_pairs[0][1].name if existing_pairs else "items"
         msg = (
-            f"Your cart has items from {existing_name}. "
-            f"Say 'replace cart with {dish.name} from {restaurant.name}' to switch, "
-            "or 'clear cart' to start over."
+            f"Your cart has {existing_dish_name} from {existing_name}. "
+            f"Want to switch to {dish.name} from {restaurant.name}? "
+            "Say 'replace cart' to switch, or add it after you place this order."
         )
         raise TwiggyError(
             ErrorCode.DIFFERENT_RESTAURANT,

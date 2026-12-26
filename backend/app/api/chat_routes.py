@@ -99,6 +99,12 @@ def _load_session_context(
     seen_eta = False
     seen_ref_spice = False
     session_allergens: list[str] = []
+    locked_session_allergens: list[str] = []
+    soft_session_allergens: list[str] = []
+    pending_replace_dish_id: str | None = None
+    seen_locked = False
+    seen_soft = False
+    seen_replace = False
     for m in reversed(msgs):
         cj = m.constraints_json or {}
         if not cj:
@@ -123,6 +129,15 @@ def _load_session_context(
         if not seen_ref_spice and "ref_spice" in cj:
             ref_spice = cj["ref_spice"]
             seen_ref_spice = True
+        if not seen_locked and "locked_session_allergens" in cj:
+            locked_session_allergens = list(cj["locked_session_allergens"] or [])
+            seen_locked = True
+        if not seen_soft and "soft_session_allergens" in cj:
+            soft_session_allergens = list(cj["soft_session_allergens"] or [])
+            seen_soft = True
+        if not seen_replace and "pending_replace_dish_id" in cj:
+            pending_replace_dish_id = cj["pending_replace_dish_id"]
+            seen_replace = True
         if not session_allergens and cj.get("session_allergens"):
             session_allergens = list(cj["session_allergens"])
     return (
@@ -136,6 +151,9 @@ def _load_session_context(
         last_search,
         min_price,
         ref_spice,
+        locked_session_allergens,
+        soft_session_allergens,
+        pending_replace_dish_id,
     )
 
 
@@ -156,6 +174,9 @@ def get_chat_history(
         persisted_max_eta,
         _,
         persisted_min_price,
+        _,
+        _,
+        _,
         _,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.build_cart_response(
@@ -278,6 +299,9 @@ async def chat_stream(
         persisted_last_search,
         persisted_min_price,
         persisted_ref_spice,
+        persisted_locked_allergens,
+        persisted_soft_allergens,
+        persisted_replace_dish_id,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.view_cart(db, profile)
 
@@ -328,6 +352,9 @@ async def chat_stream(
         "city": profile.city,
         "default_budget": profile.default_budget,
         "session_allergens": effective_allergens,
+        "locked_session_allergens": persisted_locked_allergens,
+        "soft_session_allergens": persisted_soft_allergens,
+        "pending_replace_dish_id": persisted_replace_dish_id,
         "min_price": persisted_min_price,
         "budget_cap": effective_budget_cap,
         "max_eta_min": persisted_max_eta,
@@ -390,6 +417,13 @@ async def chat_stream(
                             "last_options": final_state.get("last_options") or [],
                             "last_search": final_state.get("last_search"),
                             "session_allergens": final_state.get("session_allergens") or [],
+                            "locked_session_allergens": final_state.get(
+                                "locked_session_allergens"
+                            )
+                            or [],
+                            "soft_session_allergens": final_state.get("soft_session_allergens")
+                            or [],
+                            "pending_replace_dish_id": final_state.get("pending_replace_dish_id"),
                             "min_price": final_state.get("min_price"),
                             "budget_cap": final_state.get("budget_cap"),
                             "max_eta_min": final_state.get("max_eta_min"),

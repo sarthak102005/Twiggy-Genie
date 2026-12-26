@@ -231,6 +231,40 @@ def is_cancel_command(text: str) -> bool:
     return bool(_CANCEL_RE.match(text))
 
 
+_BARE_REPLACE_RE = re.compile(
+    r"^\s*(?:replace\s+(?:the\s+|my\s+)?cart|replace\s+it|switch(?:\s+(?:cart|restaurant))?|"
+    r"yes\s+switch|switch\s+it)[.!\s]*$",
+    re.IGNORECASE,
+)
+_GENERAL_ITEM_SWAP_RE = re.compile(
+    r"\b(?:replace|change|swap)\s+(?:the\s+|my\s+)?([a-z][a-z0-9\s]{1,40}?)\s+(?:with|for|to)\s+"
+    r"(.+?)[.!\s]*$",
+    re.IGNORECASE,
+)
+
+
+def is_bare_replace_cart_confirm(text: str) -> bool:
+    """Return True for bare 'replace cart' / 'switch' / 'replace it' / 'yes switch'.
+
+    Bare 'yes' MUST return False here so it keeps meaning order confirmation only.
+    """
+    return bool(_BARE_REPLACE_RE.match(text or ""))
+
+
+def extract_general_swap_item(text: str) -> tuple[str, str] | None:
+    """Parse 'replace/change/swap X with Y' where X is a cart dish (not 'cart')."""
+    m = _GENERAL_ITEM_SWAP_RE.search((text or "").strip())
+    if not m:
+        return None
+    target = m.group(1).strip().lower()
+    if target in {"cart", "my cart", "the cart", "order", "my order", "the order"}:
+        return None
+    new_dish = m.group(2).strip()
+    if not target or not new_dish:
+        return None
+    return target, new_dish
+
+
 def extract_replace_and_add(text: str) -> tuple[str, str | None] | None:
     """Parse explicit replace-cart-and-add commands into (dish_query, restaurant_query).
 

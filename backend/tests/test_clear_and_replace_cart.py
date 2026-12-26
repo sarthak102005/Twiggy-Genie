@@ -247,8 +247,9 @@ def test_plain_cross_restaurant_add_still_refused_with_customer_wording() -> Non
     err = exc_info.value
     assert err.code == ErrorCode.DIFFERENT_RESTAURANT
     assert "Dosa Junction 1" in err.message
-    assert "replace cart with Paneer Butter Masala from Chaat House 49" in err.message
-    assert "clear cart" in err.message
+    assert "Mysore Masala Dosa from Dosa Junction 1" in err.message
+    assert "Paneer Butter Masala from Chaat House 49" in err.message
+    assert "replace cart" in err.message.lower()
     assert "replace_cart" not in err.message
     assert "DIFFERENT_RESTAURANT" not in err.message
 

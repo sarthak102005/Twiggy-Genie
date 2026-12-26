@@ -212,16 +212,18 @@ def test_chat_cannot_relax_profile_or_session_allergens_or_diet() -> None:
     mcp = _FakeMcpClient()
     graph = build_genie_graph(mcp_client=mcp, llm_router=_NoCallLLM())  # type: ignore[arg-type]
 
-    # Turn 1: user tightens session allergens with "no soy"
+    # Turn 1: user declares a LOCKED allergy ("allergic to soy") — must NOT relax in chat.
     t1 = asyncio.run(
         graph.ainvoke(
             {
-                "user_text": "thali no soy",
+                "user_text": "thali allergic to soy",
                 "confirm_pressed": False,
                 "diet": "veg",
                 "city": "Delhi",
                 "profile_allergens": ["peanut"],
                 "session_allergens": [],
+                "locked_session_allergens": [],
+                "soft_session_allergens": [],
                 "budget_cap": 300,
                 "cart": {"items": [], "total": 0},
                 "pending_preview": None,
@@ -231,10 +233,11 @@ def test_chat_cannot_relax_profile_or_session_allergens_or_diet() -> None:
             }
         )
     )
+    assert "soy" in t1["locked_session_allergens"]
     assert "soy" in t1["session_allergens"]
     assert "peanut" in t1["profile_allergens"]
 
-    # Turn 2: user tries to relax with "soy is fine, peanut is fine, nonveg is fine"
+    # Turn 2: user tries to relax LOCKED soy allergy + profile peanut + diet -> MUST NOT relax.
     extracted, _ = extract_session_constraints("soy is fine, peanut is fine, nonveg is fine")
     assert extracted == []
     t2 = asyncio.run(
@@ -246,6 +249,8 @@ def test_chat_cannot_relax_profile_or_session_allergens_or_diet() -> None:
                 "city": "Delhi",
                 "profile_allergens": ["peanut"],
                 "session_allergens": list(t1["session_allergens"]),
+                "locked_session_allergens": list(t1["locked_session_allergens"]),
+                "soft_session_allergens": list(t1["soft_session_allergens"]),
                 "budget_cap": 300,
                 "cart": {"items": [], "total": 0},
                 "pending_preview": None,

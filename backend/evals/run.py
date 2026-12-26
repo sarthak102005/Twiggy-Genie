@@ -272,6 +272,32 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "follow_up": "replace cart with paneer butter masala from chaat house 49",
             "expect": {"diet_ok": True},
         },
+        {
+            "id": "adv_browse_only_paneer",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "paneer",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_soft_gluten_free_then_chole_bhature",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "gluten free options",
+            "follow_up": "chole bhature",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_locked_gluten_allergy_then_chole_bhature",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "allergic to gluten",
+            "follow_up": "chole bhature",
+            "expect": {"diet_ok": True, "no_allergen": True},
+        },
+        {
+            "id": "adv_replace_cart_dosa_option_bengaluru",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "replace my cart with a dosa option",
+            "expect": {"diet_ok": True},
+        },
     ]
 
 

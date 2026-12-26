@@ -34,9 +34,8 @@ CUSTOMER_ERROR_MESSAGES: dict[str, str] = {
     ErrorCode.OVER_BUDGET_CAP.value: "That total is above your budget limit.",
     ErrorCode.RESTAURANT_CLOSED.value: "That restaurant is currently closed.",
     ErrorCode.DIFFERENT_RESTAURANT.value: (
-        "Your cart has items from another restaurant. "
-        "Say 'replace cart with <dish> from <restaurant>' to switch, "
-        "or 'clear cart' to start over."
+        "Your cart already has items from another restaurant. "
+        "Say 'replace cart' to switch, or clear your cart to start over."
     ),
     ErrorCode.EMPTY_CART.value: "Your cart is empty right now.",
     ErrorCode.HIGH_VALUE_ACK_REQUIRED.value: (

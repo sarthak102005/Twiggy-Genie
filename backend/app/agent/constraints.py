@@ -175,20 +175,72 @@ def _canon_allergens_in_span(span: str) -> list[str]:
     return found
 
 
-def extract_session_constraints(text: str) -> tuple[list[str], int | None]:
-    """Extract tighten-only allergen exclusions and hard budget cap from user text."""
-    lower = text.lower()
-    allergens: list[str] = []
-    for pattern, allergen in _ALLERGEN_PATTERNS:
-        if re.search(pattern, lower):
-            if allergen not in allergens:
-                allergens.append(allergen)
-    for m in _NEGATED_ALLERGEN_CLAUSE_RE.finditer(lower):
+_LOCKED_ALLERGEN_CLAUSE_RE = re.compile(
+    rf"\b(?:allergic\s+to|can'?t\s+eat|cannot\s+eat|intolerant\s+to|severe\s+allergy\s+to)\s+"
+    rf"({_NEG_LIST_GROUP})\b"
+    rf"|\b({_ALLERGEN_TOKEN_GROUP})\s+(?:allergy|intolerance)\b",
+    re.IGNORECASE,
+)
+_RELAX_ALLERGEN_RE = re.compile(
+    rf"\b(?:allow|include|enable|unblock)\s+({_NEG_LIST_GROUP})\b"
+    rf"|\b(?:remove|clear|drop|ignore)\s+(?:the\s+)?({_ALLERGEN_TOKEN_GROUP})\s+filter\b"
+    rf"|\b({_ALLERGEN_TOKEN_GROUP})\s+is\s+(?:fine|ok|okay|allowed)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_allergen_exclusions_classified(text: str) -> tuple[list[str], list[str]]:
+    """Classify chat-stated allergen exclusions into (locked_allergies, soft_preferences).
+
+    - LOCKED (allergy): 'allergic to X', 'X allergy', 'can't eat X', 'cannot eat X'.
+      Tighten-only for the entire chat; only profile changes it.
+    - SOFT (preference): 'gluten free', 'X-free', 'no X', 'without X', 'don't contain X',
+      'avoid X', 'bina X', 'X nahi'. Relaxable by 'allow X' / 'X is fine' / New order,
+      and overridden for one turn if the user directly names a dish containing it.
+    """
+    lower = (text or "").lower()
+    if not lower:
+        return [], []
+    locked: list[str] = []
+    for m in _LOCKED_ALLERGEN_CLAUSE_RE.finditer(lower):
         span = next((g for g in m.groups() if g), "")
         for alg in _canon_allergens_in_span(span):
-            if alg not in allergens:
-                allergens.append(alg)
+            if alg not in locked:
+                locked.append(alg)
 
+    scrubbed = _LOCKED_ALLERGEN_CLAUSE_RE.sub(" ", lower)
+    soft: list[str] = []
+    for pattern, allergen in _ALLERGEN_PATTERNS:
+        if re.search(pattern, scrubbed) and allergen not in locked and allergen not in soft:
+            soft.append(allergen)
+    for m in _NEGATED_ALLERGEN_CLAUSE_RE.finditer(scrubbed):
+        span = next((g for g in m.groups() if g), "")
+        for alg in _canon_allergens_in_span(span):
+            if alg not in locked and alg not in soft:
+                soft.append(alg)
+    return sorted(locked), sorted(soft)
+
+
+def extract_allergen_relaxations(text: str) -> list[str]:
+    """Parse explicit soft-allergen relaxation phrases ('allow X', 'X is fine', etc.)."""
+    lower = (text or "").lower()
+    if not lower:
+        return []
+    found: list[str] = []
+    for m in _RELAX_ALLERGEN_RE.finditer(lower):
+        span = next((g for g in m.groups() if g), "")
+        for alg in _canon_allergens_in_span(span):
+            if alg not in found:
+                found.append(alg)
+    return sorted(found)
+
+
+def extract_session_constraints(text: str) -> tuple[list[str], int | None]:
+    """Extract allergen exclusions (union of locked & soft) and hard budget cap."""
+    locked, soft = extract_allergen_exclusions_classified(text)
+    allergens = sorted(set(locked) | set(soft))
+
+    lower = text.lower()
     budget_cap: int | None = None
     for pattern in _BUDGET_PATTERNS:
         m = re.search(pattern, lower)
@@ -197,7 +249,51 @@ def extract_session_constraints(text: str) -> tuple[list[str], int | None]:
             if val > 0:
                 budget_cap = min(budget_cap, val) if budget_cap is not None else val
 
-    return sorted(allergens), budget_cap
+    return allergens, budget_cap
+
+
+_DISH_FILLER_RE = re.compile(
+    r"\b(?:a|an|the|some|any|option|options|dish|dishes|item|items|something|one|please|pls)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_dish_filler(text: str) -> str:
+    """Strip conversational filler words ('a dosa option' -> 'dosa')."""
+    cleaned = _DISH_FILLER_RE.sub(" ", (text or "").strip())
+    return re.sub(r"\s+", " ", cleaned).strip(" .,!?")
+
+
+_ORDER_INTENT_RE = re.compile(
+    r"\b(?:order|get\s+me|i\s+want|i'?d\s+like|i\s+would\s+like|add|buy|book|give\s+me|"
+    r"pack|send|pick|choose|select|replace|swap|change|switch|cancel|clear|empty|confirm|"
+    r"yes|haan|han|place\s+it|for\s+(?:two|three|four|five|\d+)|"
+    r"\d+\s*(?:plates?|orders?|pcs|pieces|bowls?|x))\b"
+    r"|\b\S+\s+from\s+\S+\b",
+    re.IGNORECASE,
+)
+_BROWSE_INTENT_RE = re.compile(
+    r"\b(?:options?|show|suggest|recommend|what'?s\s+available|whats\s+available|"
+    r"available|any|browse|list|menu|batao|bataao|dikhao|dikhado|find)\b",
+    re.IGNORECASE,
+)
+
+
+def is_browse_only_intent(text: str) -> bool:
+    """Return True for BROWSE turns where add_to_cart and preview_order must be blocked.
+
+    ORDER intent (explicit order verbs, quantities, 'X from Y') returns False.
+    BROWSE intent ('options', 'show', 'suggest', bare 1-3 word dish/cuisine queries) returns True.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _ORDER_INTENT_RE.search(cleaned):
+        return False
+    if _BROWSE_INTENT_RE.search(cleaned):
+        return True
+    words = [w for w in re.findall(r"[a-zA-Z]+", cleaned) if w]
+    return 1 <= len(words) <= 3
 
 
 _INCLUDE_CLAUSE_RE = re.compile(

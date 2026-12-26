@@ -21,13 +21,15 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agent.constraints import (
     clamp_spice,
+    extract_allergen_exclusions_classified,
+    extract_allergen_relaxations,
     extract_eta_update,
     extract_included_allergens,
     extract_price_range_update,
     extract_relative_spice,
-    extract_session_constraints,
     extract_spice_constraints,
     format_history_plain_text,
+    is_browse_only_intent,
     is_cap_only_update,
     is_spiciest_request,
     is_strict_affirmative,
@@ -35,6 +37,7 @@ from app.agent.constraints import (
     merge_budget_caps,
     merge_eta_caps,
     needs_clarification,
+    strip_dish_filler,
     trim_tool_result,
 )
 from app.agent.entity_resolver import (
@@ -55,9 +58,11 @@ from app.agent.mcp_client import FORBIDDEN_LLM_TOOLS, MCPHttpClient
 from app.agent.options import (
     AmbiguousPick,
     allowed_dish_ids_from_state,
+    extract_general_swap_item,
     extract_options_from_tool_result,
     extract_replace_and_add,
     format_options_for_prompt,
+    is_bare_replace_cart_confirm,
     is_cancel_command,
     resolve_option_pick,
 )
@@ -106,8 +111,14 @@ class AgentState(TypedDict, total=False):
     profile_allergens: list[str]
     city: str
     default_budget: int | None
-    # Session tighten-only constraints (allergens/diet) and replaceable caps
+    # Session exclusions: LOCKED (allergy, tighten-only) vs SOFT (preference, relaxable)
     session_allergens: list[str]
+    locked_session_allergens: list[str]
+    soft_session_allergens: list[str]
+    pending_replace_dish_id: str | None
+    browse_only: bool
+    soft_override_note: str | None
+    item_swap_req: dict[str, str] | None
     required_allergens: list[str]
     required_allergens_mode: str
     min_price: int | None
@@ -260,16 +271,17 @@ def _make_options_ctx(
     max_options: int = 5,
 ) -> OptionsContext:
     """Build the single per-turn OptionsContext passed to `emit_options`."""
-    excl = tuple(
-        sorted(
-            {
-                str(a).lower()
-                for a in list(state.get("profile_allergens") or [])
-                + list(state.get("session_allergens") or [])
-                if a
-            }
+    # During a single-turn soft override (e.g. user directly asked for "chole bhature" after
+    # soft "gluten free"), exclude ONLY profile + locked allergens in emit_options.
+    if state.get("soft_override_note"):
+        excl_src = list(state.get("profile_allergens") or []) + list(
+            state.get("locked_session_allergens") or []
         )
-    )
+    else:
+        excl_src = list(state.get("profile_allergens") or []) + list(
+            state.get("session_allergens") or []
+        )
+    excl = tuple(sorted({str(a).lower() for a in excl_src if a}))
     req = tuple(str(a).lower() for a in (state.get("required_allergens") or []) if a)
     req_mode: Literal["all", "any"] = (
         "any" if str(state.get("required_allergens_mode") or "all").lower() == "any" else "all"
@@ -332,10 +344,62 @@ def build_genie_graph(
             # Anything beyond a bare affirmative VOIDS the pending preview!
             pending = None
 
-        # Allergens & diet are STRICTLY tighten-only (chat can never relax them).
-        # Session preference caps (budget, ETA, spice) may be replaced or cleared
-        # by the user's latest explicit statement.
-        new_allergens, _ = extract_session_constraints(text)
+        # Two classes of chat-stated exclusions:
+        # - LOCKED (allergy): 'allergic to X', 'X allergy', 'can't eat X' -> tighten-only forever.
+        # - SOFT (preference): 'gluten free', 'no X', 'without X', 'avoid X' -> relaxable by
+        #   'allow X', 'X is fine', 'remove the X filter', or New order; overridden for a single
+        #   turn when the user directly names a dish containing it.
+        new_locked, new_soft = extract_allergen_exclusions_classified(text)
+        relaxed_algs = extract_allergen_relaxations(text)
+        prev_locked = [str(a).lower() for a in (state.get("locked_session_allergens") or [])]
+        prev_soft = [str(a).lower() for a in (state.get("soft_session_allergens") or [])]
+        profile_algs = {str(a).lower() for a in (state.get("profile_allergens") or [])}
+        # Backwards-compat: if a test/caller passes session_allergens without locked/soft split,
+        # treat pre-existing items not in prev_locked as SOFT unless locked explicitly.
+        if not prev_locked and not prev_soft and state.get("session_allergens"):
+            prev_soft = [str(a).lower() for a in (state.get("session_allergens") or [])]
+
+        merged_locked = sorted(set(prev_locked) | set(new_locked))
+        merged_soft = sorted((set(prev_soft) | set(new_soft)) - set(merged_locked) - profile_algs)
+
+        # Handle explicit relaxation ("allow gluten", "soy is fine", "remove the gluten filter")
+        if relaxed_algs:
+            blocked_relax = sorted(set(relaxed_algs) & (set(merged_locked) | profile_algs))
+            if blocked_relax:
+                names = ", ".join(c.replace("_", " ") for c in blocked_relax)
+                return {
+                    "pending_preview": pending,
+                    "session_allergens": sorted(set(merged_locked) | set(merged_soft)),
+                    "locked_session_allergens": merged_locked,
+                    "soft_session_allergens": merged_soft,
+                    "pending_replace_dish_id": None,
+                    "hallucinated_entities": 0,
+                    "final_reply": (
+                        f"I can't allow {names} because it's marked as an allergy in your "
+                        "profile or chat. Only your profile settings can change allergies."
+                    ),
+                    "route": "clarify",
+                }
+            cleared_soft = sorted(set(relaxed_algs) & set(merged_soft))
+            if cleared_soft:
+                merged_soft = sorted(set(merged_soft) - set(cleared_soft))
+                names = ", ".join(c.replace("_", " ") for c in cleared_soft)
+                return {
+                    "pending_preview": pending,
+                    "session_allergens": sorted(set(merged_locked) | set(merged_soft)),
+                    "locked_session_allergens": merged_locked,
+                    "soft_session_allergens": merged_soft,
+                    "pending_replace_dish_id": None,
+                    "hallucinated_entities": 0,
+                    "final_reply": (
+                        f"Okay, {names} is allowed again. "
+                        "If you're allergic, update your profile."
+                    ),
+                    "route": "clarify",
+                }
+
+        new_allergens = sorted(set(new_locked) | set(new_soft))
+        merged_allergens = sorted(set(merged_locked) | set(merged_soft))
         min_updated, new_min_val, budget_updated, new_budget_val = extract_price_range_update(text)
         eta_updated, new_eta_val = extract_eta_update(text)
         sweet_req = is_sweet_request(text)
@@ -388,9 +452,7 @@ def build_genie_graph(
             elif rel_spice == "less":
                 prev_lvl = clamp_spice(ref_spice - 1)
                 min_spice, max_spice = None, prev_lvl
-        merged_allergens = sorted(
-            set(state.get("session_allergens") or []) | set(new_allergens)
-        )
+        # (Keep merged_allergens already computed above with LOCKED/SOFT split.)
         req_allergens, req_mode = extract_included_allergens(text)
         # Profile and session exclusions ALWAYS win; on conflict say so plainly.
         if req_allergens:
@@ -474,10 +536,32 @@ def build_genie_graph(
                 "route": "pick_option",
             }
 
+        # Bare "replace cart" / "switch" / "replace it" / "yes switch" confirms a stored
+        # cross-restaurant dish from the previous DIFFERENT_RESTAURANT refusal.
+        # Bare "yes" NEVER enters here (it stays order confirmation only).
+        cart = state.get("cart") or {}
+        stored_replace_id = state.get("pending_replace_dish_id")
+        if stored_replace_id and is_bare_replace_cart_confirm(text):
+            return {
+                "pending_preview": None,
+                "shown_confirmation_id": None,
+                "session_allergens": merged_allergens,
+                "locked_session_allergens": merged_locked,
+                "soft_session_allergens": merged_soft,
+                "min_price": merged_min_price,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "last_options": last_options,
+                "pending_replace_dish_id": None,
+                "replace_cart_req": {"dish_id": str(stored_replace_id)},
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "route": "replace_cart",
+            }
+
         # Deterministic replace-cart-and-add command ("clear cart and add X from Y",
         # "replace cart with X from Y", "switch to X from Y", Hinglish "cart badal ke X daalo")
         # — 0 LLM calls, works in no-LLM mode! Only explicit wording sets replace_cart=True.
-        cart = state.get("cart") or {}
         replace_req = extract_replace_and_add(text)
         if replace_req is not None:
             r_dish, r_rest = replace_req
@@ -485,15 +569,46 @@ def build_genie_graph(
                 "pending_preview": None,
                 "shown_confirmation_id": None,
                 "session_allergens": merged_allergens,
+                "locked_session_allergens": merged_locked,
+                "soft_session_allergens": merged_soft,
                 "min_price": merged_min_price,
                 "budget_cap": merged_budget,
                 "max_eta_min": merged_eta,
                 "last_options": last_options,
+                "pending_replace_dish_id": None,
                 "replace_cart_req": {"dish_query": r_dish, "restaurant_query": r_rest},
                 "hallucinated_entities": 0,
                 "hallucinated_violations": [],
                 "route": "replace_cart",
             }
+
+        # Deterministic swap-cart-line ("replace my kadai paneer with a dosa option")
+        # when X matches a cart item and there's no spice/price comparator.
+        gen_swap = extract_general_swap_item(text)
+        if gen_swap is not None and bool(cart.get("items")) and extract_swap_request(text) is None:
+            target_t, new_q = gen_swap
+            cart_match = any(
+                target_t in str(it.get("name") or "").lower()
+                or normalize_dish_name(target_t) in normalize_dish_name(str(it.get("name") or ""))
+                for it in (cart.get("items") or [])
+            )
+            if cart_match:
+                return {
+                    "pending_preview": None,
+                    "shown_confirmation_id": None,
+                    "session_allergens": merged_allergens,
+                    "locked_session_allergens": merged_locked,
+                    "soft_session_allergens": merged_soft,
+                    "min_price": merged_min_price,
+                    "budget_cap": merged_budget,
+                    "max_eta_min": merged_eta,
+                    "last_options": last_options,
+                    "pending_replace_dish_id": None,
+                    "item_swap_req": {"target_term": target_t, "new_dish_query": new_q},
+                    "hallucinated_entities": 0,
+                    "hallucinated_violations": [],
+                    "route": "item_swap",
+                }
 
         # Deterministic cancel/clear cart command (also works in no-LLM mode!) — 0 LLM calls!
         if is_cancel_command(text) and bool(cart.get("items")):
@@ -634,9 +749,50 @@ def build_genie_graph(
         # Only when a hard term (restaurant/cuisine/dish) has NO safe match in the user's
         # city, diet, and allergen scope do we enter the not-found template path and block
         # add_to_cart / preview_order for the rest of the turn.
-        effective_allergens = sorted(
-            set(state.get("profile_allergens") or []) | set(merged_allergens)
-        )
+        # Single-turn SOFT override: if the user directly names a dish (e.g. "chole bhature")
+        # that conflicts ONLY with soft_session_allergens (NOT profile or LOCKED allergies),
+        # show the dish with its amber allergen chip + a one-line note for this turn only.
+        effective_allergens_hard = sorted(profile_algs | set(merged_locked))
+        soft_override_note: str | None = None
+        turn_soft_allergens = list(merged_soft)
+        hard_terms_all = extract_hard_terms(text)
+        dish_terms_named = [t for t in hard_terms_all if t.kind == "dish"]
+        if dish_terms_named and merged_soft and not new_soft:
+            missing_with_soft = find_missing_hard_terms(
+                text,
+                city=state.get("city", "Bengaluru"),
+                diet=state.get("diet", "veg"),
+                allergens=sorted(set(effective_allergens_hard) | set(merged_soft)),
+            )
+            missing_without_soft = find_missing_hard_terms(
+                text,
+                city=state.get("city", "Bengaluru"),
+                diet=state.get("diet", "veg"),
+                allergens=effective_allergens_hard,
+            )
+            if missing_with_soft and not missing_without_soft:
+                # Directly named dish exists once soft filter is lifted for this turn!
+                d_label = missing_with_soft[0].label
+                cat_idx = load_catalog_index()
+                found_algs: set[str] = set()
+                city_l = str(state.get("city") or "").strip().lower()
+                for meta in cat_idx.values():
+                    if city_l and str(meta.get("city") or "").strip().lower() != city_l:
+                        continue
+                    if d_label.lower() in str(meta.get("name") or "").lower():
+                        found_algs.update(
+                            str(a).lower() for a in (meta.get("allergens") or [])
+                        )
+                overridden = sorted(found_algs & set(merged_soft))
+                if overridden:
+                    turn_soft_allergens = [a for a in merged_soft if a not in overridden]
+                    alg_str = ", ".join(a.replace("_", " ") for a in overridden)
+                    soft_override_note = (
+                        f"Contains {alg_str} (shown because you asked for {d_label}; "
+                        "update your profile if allergic)."
+                    )
+
+        effective_allergens = sorted(set(effective_allergens_hard) | set(turn_soft_allergens))
         missing_terms: list[HardTerm] = find_missing_hard_terms(
             text,
             city=state.get("city", "Bengaluru"),
@@ -647,6 +803,9 @@ def build_genie_graph(
             return {
                 "pending_preview": pending,
                 "session_allergens": merged_allergens,
+                "locked_session_allergens": merged_locked,
+                "soft_session_allergens": merged_soft,
+                "pending_replace_dish_id": None,
                 "budget_cap": merged_budget,
                 "min_spice": min_spice,
                 "max_spice": max_spice,
@@ -666,8 +825,9 @@ def build_genie_graph(
         # When the resolver finds a hard dish/cuisine term that HAS safe matches, prefetch
         # search_restaurants(query=<term>) in code before the model so cards always match
         # the user's actual request (e.g. "thali" never becomes Aloo Paratha / Dal Makhani).
-        hard_terms = extract_hard_terms(text)
+        hard_terms = hard_terms_all
         prefetch_terms = [t for t in hard_terms if t.kind in {"dish", "cuisine"}]
+        browse_only = is_browse_only_intent(text)
         if prefetch_terms:
             next_route = "prefetch_options"
         elif req_allergens:
@@ -703,6 +863,11 @@ def build_genie_graph(
         return {
             "pending_preview": pending,
             "session_allergens": merged_allergens,
+            "locked_session_allergens": merged_locked,
+            "soft_session_allergens": merged_soft,
+            "pending_replace_dish_id": None,
+            "browse_only": browse_only,
+            "soft_override_note": soft_override_note,
             "required_allergens": req_allergens,
             "required_allergens_mode": req_mode,
             "min_price": merged_min_price,
@@ -890,10 +1055,15 @@ def build_genie_graph(
         if is_err:
             code = str(cart_data.get("code", "ERROR"))
             friendly = customer_message_for_code(code, str(cart_data.get("message", "")))
+            if code == "DIFFERENT_RESTAURANT" and cart_data.get("message"):
+                friendly = str(cart_data["message"])
             reply = f"Couldn't add {opt.get('name', dish_id)}: {friendly}"
             await _emit("error", {"code": code, "message": friendly})
             await _emit("token", {"text": reply})
-            return {"final_reply": reply, "tool_trace": trace}
+            ret: dict[str, Any] = {"final_reply": reply, "tool_trace": trace}
+            if code == "DIFFERENT_RESTAURANT":
+                ret["pending_replace_dish_id"] = str(dish_id)
+            return ret
 
         await _emit("cart", cart_data)
         await _emit("tool_start", {"tool": "preview_order", "arguments": {}})
@@ -982,7 +1152,9 @@ def build_genie_graph(
         city, budget cap) or not found, the original cart is kept completely untouched.
         """
         req = state.get("replace_cart_req") or {}
-        dish_q = str(req.get("dish_query") or "").strip()
+        forced_dish_id = str(req.get("dish_id") or "").strip()
+        dish_q_raw = str(req.get("dish_query") or "").strip()
+        dish_q = strip_dish_filler(dish_q_raw) or dish_q_raw
         rest_q = str(req.get("restaurant_query") or "").strip()
         trace = list(state.get("tool_trace") or [])
         tool_calls = int(state.get("tool_calls", 0))
@@ -995,38 +1167,78 @@ def build_genie_graph(
         norm_rest_q = normalize_dish_name(rest_q) if rest_q else ""
         city_l = str(state.get("city") or "").strip().lower()
 
-        # Look up matching dish in catalog so policy-blocked/closed dishes still hit
-        # cart_service.add_to_cart and return the exact refusal while preserving the cart.
         cat = load_catalog_index()
         candidates: list[tuple[int, dict[str, Any]]] = []
-        for did, meta in cat.items():
-            if city_l and str(meta.get("city") or "").strip().lower() != city_l:
-                continue
-            r_name_n = normalize_dish_name(str(meta.get("restaurant_name") or ""))
-            d_name_n = normalize_dish_name(str(meta.get("name") or ""))
-            if norm_rest_q and norm_rest_q not in r_name_n:
-                continue
-            if norm_dish_q and norm_dish_q not in d_name_n:
-                continue
-            score = 0
-            if str(meta.get("name") or "").strip().lower() == dish_q.strip().lower():
-                score += 5
-            if d_name_n == norm_dish_q:
-                score += 10
-            if norm_rest_q and r_name_n == norm_rest_q:
-                score += 10
-            if meta.get("is_open", True):
-                score += 2
-            candidates.append((score, {**meta, "dish_id": did}))
+        if forced_dish_id:
+            if forced_dish_id in cat:
+                candidates.append((100, {**cat[forced_dish_id], "dish_id": forced_dish_id}))
+            else:
+                candidates.append((100, {"dish_id": forced_dish_id, "name": forced_dish_id}))
+        else:
+            for did, meta in cat.items():
+                if city_l and str(meta.get("city") or "").strip().lower() != city_l:
+                    continue
+                r_name_n = normalize_dish_name(str(meta.get("restaurant_name") or ""))
+                d_name_n = normalize_dish_name(str(meta.get("name") or ""))
+                if norm_rest_q and norm_rest_q not in r_name_n:
+                    continue
+                if norm_dish_q and norm_dish_q not in d_name_n:
+                    continue
+                score = 0
+                if str(meta.get("name") or "").strip().lower() == dish_q.strip().lower():
+                    score += 5
+                if d_name_n == norm_dish_q:
+                    score += 10
+                if norm_rest_q and r_name_n == norm_rest_q:
+                    score += 10
+                if meta.get("is_open", True):
+                    score += 2
+                candidates.append((score, {**meta, "dish_id": did}))
 
         if not candidates:
             target_label = f"{dish_q} from {rest_q}" if rest_q else dish_q
             reply = f"I couldn't find {target_label} in your city.{keep_note}"
             await _emit("token", {"text": reply})
-            return {"final_reply": reply, "tool_trace": trace, "replace_cart_req": None}
+            return {
+                "final_reply": reply,
+                "tool_trace": trace,
+                "replace_cart_req": None,
+                "pending_replace_dish_id": None,
+            }
 
         candidates.sort(key=lambda pair: (-pair[0], int(pair[1].get("price") or 0)))
-        chosen = candidates[0][1]
+        # If the user did NOT name a restaurant and multiple distinct open dishes match,
+        # show up to 5 safe cards and ask which one instead of guessing silently.
+        if not forced_dish_id and not rest_q and len(candidates) > 1:
+            raw_opts = [{**m, "dish_id": m["dish_id"]} for _, m in candidates[:15]]
+            shown_opts = await emit_options(
+                _make_options_ctx(state, _emit, candidate_pool=raw_opts),
+                raw_opts,
+            )
+            if len(shown_opts) > 1:
+                names = ", ".join(
+                    f"{o['name']} from {o['restaurant_name']} (₹{o['price']})"
+                    for o in shown_opts[:3]
+                )
+                reply = (
+                    f"I found several {dish_q} options: {names}. "
+                    "Tap one to replace your cart, or name the restaurant."
+                )
+                await _emit("token", {"text": reply})
+                return {
+                    "last_options": shown_opts,
+                    "candidate_options": shown_opts,
+                    "final_reply": reply,
+                    "tool_trace": trace,
+                    "replace_cart_req": None,
+                    "pending_replace_dish_id": None,
+                }
+            if len(shown_opts) == 1:
+                chosen = shown_opts[0]
+            else:
+                chosen = candidates[0][1]
+        else:
+            chosen = candidates[0][1]
         dish_id = str(chosen["dish_id"])
         dish_name = str(chosen.get("name") or dish_id)
         rest_name = str(chosen.get("restaurant_name") or "")
@@ -1122,6 +1334,93 @@ def build_genie_graph(
             "tool_calls": tool_calls,
             "tool_ms": tool_ms,
             "replace_cart_req": None,
+            "pending_replace_dish_id": None,
+        }
+
+    async def item_swap_node(state: AgentState) -> dict[str, Any]:
+        """Swap a cart line for a named dish term ('replace my kadai paneer with a dosa option')."""
+        req = state.get("item_swap_req") or {}
+        target_t = str(req.get("target_term") or "").strip()
+        new_q_raw = str(req.get("new_dish_query") or "").strip()
+        new_q = strip_dish_filler(new_q_raw) or new_q_raw
+        norm_new_q = normalize_dish_name(new_q)
+        city_l = str(state.get("city") or "").strip().lower()
+        trace = list(state.get("tool_trace") or [])
+        cur_cart = state.get("cart") or {}
+        rest_id = str(cur_cart.get("restaurant_id") or "")
+
+        cat = load_catalog_index()
+        same_rest: list[dict[str, Any]] = []
+        in_city: list[dict[str, Any]] = []
+        for did, meta in cat.items():
+            if city_l and str(meta.get("city") or "").strip().lower() != city_l:
+                continue
+            if norm_new_q not in normalize_dish_name(str(meta.get("name") or "")):
+                continue
+            entry = {**meta, "dish_id": did}
+            if rest_id and str(meta.get("restaurant_id") or "") == rest_id:
+                same_rest.append(entry)
+            in_city.append(entry)
+
+        if not in_city:
+            reply = f"I couldn't find any {new_q} dishes in your city. I kept your cart unchanged."
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "tool_trace": trace, "item_swap_req": None}
+
+        # Prefer safe candidates from the same restaurant; otherwise show cards from the city.
+        pool = same_rest if same_rest else in_city
+        shown = await emit_options(
+            _make_options_ctx(state, _emit, candidate_pool=pool),
+            pool,
+        )
+        if not shown:
+            reply = f"I found {new_q} in your city, but none match your current filters."
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "tool_trace": trace, "item_swap_req": None}
+
+        if len(same_rest) == 1 and len(shown) == 1:
+            # Exactly one clear match in the current restaurant -> swap it deterministically.
+            old_items = [
+                it for it in (cur_cart.get("items") or [])
+                if target_t in str(it.get("name") or "").lower()
+                or normalize_dish_name(target_t) in normalize_dish_name(str(it.get("name") or ""))
+            ]
+            old_it = old_items[0] if old_items else (cur_cart.get("items") or [{}])[0]
+            new_opt = shown[0]
+            rm_args = {"dish_id": old_it["dish_id"], "quantity": 0, "mode": "set"}
+            await mcp_client.call_tool("add_to_cart", rm_args)
+            add_args = {"dish_id": new_opt["dish_id"], "quantity": int(old_it.get("quantity") or 1)}
+            a_err, a_cart = await mcp_client.call_tool("add_to_cart", add_args)
+            if not a_err:
+                await _emit("cart", a_cart)
+                reply = (
+                    f"Swapped {old_it.get('name')} for {new_opt['name']} "
+                    f"(spice {new_opt['spice_level']}/5, ₹{new_opt['price']})."
+                )
+                await _emit("token", {"text": reply})
+                return {
+                    "cart": a_cart,
+                    "last_options": shown,
+                    "candidate_options": shown,
+                    "final_reply": reply,
+                    "tool_trace": trace,
+                    "item_swap_req": None,
+                }
+
+        names = ", ".join(
+            f"{o['name']} from {o['restaurant_name']} (₹{o['price']})" for o in shown[:3]
+        )
+        reply = (
+            f"Here are {new_q} options to replace {target_t}: {names}. "
+            "Tap one to switch, or say 'replace cart' after picking."
+        )
+        await _emit("token", {"text": reply})
+        return {
+            "last_options": shown,
+            "candidate_options": shown,
+            "final_reply": reply,
+            "tool_trace": trace,
+            "item_swap_req": None,
         }
 
     async def prefetch_options_node(state: AgentState) -> dict[str, Any]:
@@ -1138,7 +1437,12 @@ def build_genie_graph(
             args["cuisine"] = val
         elif kind == "dish" and val:
             args["query"] = val
-        if state.get("session_allergens"):
+        # During a single-turn soft override, do NOT pass the overridden soft allergen to MCP.
+        if state.get("soft_override_note"):
+            locked_only = list(state.get("locked_session_allergens") or [])
+            if locked_only:
+                args["exclude_allergens"] = locked_only
+        elif state.get("session_allergens"):
             args["exclude_allergens"] = list(state["session_allergens"])
         if state.get("required_allergens"):
             args["include_allergens"] = list(state["required_allergens"])
@@ -1417,6 +1721,32 @@ def build_genie_graph(
                             "route": "done",
                         }
 
+        # Browse-only turn: show cards + short sentence, NEVER call add_to_cart or preview_order.
+        if state.get("browse_only", False) and locked_opts:
+            note = state.get("soft_override_note")
+            label = val or (str(first.get("label") or "matching"))
+            reply = f"Here are {label} options. Tap one to add it."
+            if note:
+                reply = f"{reply} Note: {note}"
+            await _emit("token", {"text": reply})
+            new_ref_sp = state.get("ref_spice")
+            if locked_opts[0].get("spice_level") is not None:
+                new_ref_sp = int(locked_opts[0]["spice_level"])
+            return {
+                "tool_trace": trace,
+                "tool_calls": int(state.get("tool_calls", 0)) + 1,
+                "tool_ms": tool_ms,
+                "last_options": locked_opts,
+                "candidate_options": locked_opts,
+                "last_search": saved_last_search,
+                "turn_options_emitted": True,
+                "options_locked": True,
+                "browse_only": True,
+                "ref_spice": new_ref_sp,
+                "final_reply": reply,
+                "route": "done",
+            }
+
         # Inject the pre-fetched result so the model sees exact dishes and cannot drift
         msgs.append(
             {
@@ -1505,7 +1835,12 @@ def build_genie_graph(
             args["cuisine"] = val
         else:
             args["query"] = val
-        if state.get("session_allergens"):
+        # During a single-turn soft override, do NOT pass the overridden soft allergen to MCP.
+        if state.get("soft_override_note"):
+            locked_only = list(state.get("locked_session_allergens") or [])
+            if locked_only:
+                args["exclude_allergens"] = locked_only
+        elif state.get("session_allergens"):
             args["exclude_allergens"] = list(state["session_allergens"])
         if min_price is not None:
             args["min_price"] = min_price
@@ -2650,18 +2985,24 @@ def build_genie_graph(
                     )
                     continue
 
-            # Guard: after an empty/NOT_FOUND search in this turn, NEVER silently add or preview!
-            if state.get("alternatives_only", False) and tc.name in {
-                "add_to_cart",
-                "preview_order",
-            }:
+            # Guard: on BROWSE turns ("paneer", "options for paneer", "show me biryani") or
+            # empty/NOT_FOUND searches, NEVER call add_to_cart or preview_order!
+            if (state.get("browse_only", False) or state.get("alternatives_only", False)) and (
+                tc.name in {"add_to_cart", "preview_order"}
+            ):
+                is_browse = bool(state.get("browse_only", False))
                 alt_block = {
-                    "code": "ALTERNATIVES_ONLY",
+                    "code": "BROWSE_ONLY" if is_browse else "ALTERNATIVES_ONLY",
                     "message": (
-                        "The requested item or restaurant wasn't found. "
-                        "Ask the user to pick an alternative first."
+                        "The user is browsing options, not ordering yet. "
+                        "Show the cards and ask which one they want to add."
+                        if is_browse
+                        else (
+                            "The requested item or restaurant wasn't found. "
+                            "Ask the user to pick an alternative first."
+                        )
                     ),
-                    "hint": "Present the safe alternatives and wait for an explicit pick.",
+                    "hint": "Present the safe options and wait for an explicit pick.",
                 }
                 trace.append(
                     {
@@ -2731,6 +3072,11 @@ def build_genie_graph(
             )
 
             if is_err:
+                if tc.name == "add_to_cart" and payload.get("code") == "DIFFERENT_RESTAURANT":
+                    state = {
+                        **state,
+                        "pending_replace_dish_id": str(args.get("dish_id") or "").strip() or None,
+                    }
                 await _emit("error", {"tool": tc.name, **payload})
             else:
                 if tc.name == "search_restaurants":
@@ -2951,6 +3297,7 @@ def build_genie_graph(
             "turn_options_emitted": bool(state.get("turn_options_emitted", False)),
             "ref_spice": state.get("ref_spice"),
             "not_found_label": state.get("not_found_label"),
+            "pending_replace_dish_id": state.get("pending_replace_dish_id"),
             "route": "agent_llm",
         }
 
@@ -2961,6 +3308,7 @@ def build_genie_graph(
         "pick_option",
         "clear_cart",
         "replace_cart",
+        "item_swap",
         "cap_update",
         "swap_item",
         "spiciest",
@@ -2975,6 +3323,7 @@ def build_genie_graph(
             "pick_option",
             "clear_cart",
         "replace_cart",
+        "item_swap",
             "cap_update",
             "swap_item",
             "spiciest",
@@ -3004,6 +3353,7 @@ def build_genie_graph(
     graph.add_node("pick_option", pick_option_node)
     graph.add_node("clear_cart", clear_cart_node)
     graph.add_node("replace_cart", replace_cart_node)
+    graph.add_node("item_swap", item_swap_node)
     graph.add_node("cap_update", cap_update_node)
     graph.add_node("swap_item", swap_item_node)
     graph.add_node("spiciest", spiciest_node)
@@ -3019,6 +3369,7 @@ def build_genie_graph(
     graph.add_edge("pick_option", END)
     graph.add_edge("clear_cart", END)
     graph.add_edge("replace_cart", END)
+    graph.add_edge("item_swap", END)
     graph.add_edge("cap_update", END)
     graph.add_edge("swap_item", END)
     graph.add_edge("spiciest", END)

@@ -56,11 +56,17 @@ from app.agent.options import (
     AmbiguousPick,
     allowed_dish_ids_from_state,
     extract_options_from_tool_result,
+    extract_replace_and_add,
     format_options_for_prompt,
     is_cancel_command,
     resolve_option_pick,
 )
-from app.agent.options_gate import OptionsContext, emit_options, normalize_dish_name
+from app.agent.options_gate import (
+    OptionsContext,
+    emit_options,
+    load_catalog_index,
+    normalize_dish_name,
+)
 from app.agent.swap import (
     extract_swap_request,
     rank_swap_candidates,
@@ -116,6 +122,7 @@ class AgentState(TypedDict, total=False):
     is_spiciest_req: bool
     initial_cart_version: int
     swap_request: dict[str, Any] | None
+    replace_cart_req: dict[str, Any] | None
     # Grounding tracking (for eval metrics)
     hallucinated_entities: int
     hallucinated_violations: list[str]
@@ -467,11 +474,32 @@ def build_genie_graph(
                 "route": "pick_option",
             }
 
-        # Deterministic cancel/clear cart command (also works in no-LLM mode!) — 0 LLM calls!
+        # Deterministic replace-cart-and-add command ("clear cart and add X from Y",
+        # "replace cart with X from Y", "switch to X from Y", Hinglish "cart badal ke X daalo")
+        # — 0 LLM calls, works in no-LLM mode! Only explicit wording sets replace_cart=True.
         cart = state.get("cart") or {}
+        replace_req = extract_replace_and_add(text)
+        if replace_req is not None:
+            r_dish, r_rest = replace_req
+            return {
+                "pending_preview": None,
+                "shown_confirmation_id": None,
+                "session_allergens": merged_allergens,
+                "min_price": merged_min_price,
+                "budget_cap": merged_budget,
+                "max_eta_min": merged_eta,
+                "last_options": last_options,
+                "replace_cart_req": {"dish_query": r_dish, "restaurant_query": r_rest},
+                "hallucinated_entities": 0,
+                "hallucinated_violations": [],
+                "route": "replace_cart",
+            }
+
+        # Deterministic cancel/clear cart command (also works in no-LLM mode!) — 0 LLM calls!
         if is_cancel_command(text) and bool(cart.get("items")):
             return {
                 "pending_preview": None,
+                "shown_confirmation_id": None,
                 "session_allergens": merged_allergens,
                 "min_price": None,
                 "budget_cap": None,
@@ -934,14 +962,166 @@ def build_genie_graph(
             if not is_err:
                 last_cart = res
         await _emit("cart", last_cart)
-        reply = "Your cart is now empty."
+        reply = "Cart cleared."
         await _emit("token", {"text": reply})
         return {
             "cart": last_cart,
             "pending_preview": None,
+            "shown_confirmation_id": None,
+            "min_price": None,
             "budget_cap": None,
+            "max_eta_min": None,
             "final_reply": reply,
             "tool_trace": trace,
+        }
+
+    async def replace_cart_node(state: AgentState) -> dict[str, Any]:
+        """Deterministically replace the cart with a requested dish (0 LLM calls).
+
+        If the target dish is blocked by ANY policy rule (allergen, diet, closed restaurant,
+        city, budget cap) or not found, the original cart is kept completely untouched.
+        """
+        req = state.get("replace_cart_req") or {}
+        dish_q = str(req.get("dish_query") or "").strip()
+        rest_q = str(req.get("restaurant_query") or "").strip()
+        trace = list(state.get("tool_trace") or [])
+        tool_calls = int(state.get("tool_calls", 0))
+        tool_ms = int(state.get("tool_ms", 0))
+        cur_cart = state.get("cart") or {}
+        had_items = bool(cur_cart.get("items"))
+        keep_note = " I kept your current cart unchanged." if had_items else ""
+
+        norm_dish_q = normalize_dish_name(dish_q)
+        norm_rest_q = normalize_dish_name(rest_q) if rest_q else ""
+        city_l = str(state.get("city") or "").strip().lower()
+
+        # Look up matching dish in catalog so policy-blocked/closed dishes still hit
+        # cart_service.add_to_cart and return the exact refusal while preserving the cart.
+        cat = load_catalog_index()
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        for did, meta in cat.items():
+            if city_l and str(meta.get("city") or "").strip().lower() != city_l:
+                continue
+            r_name_n = normalize_dish_name(str(meta.get("restaurant_name") or ""))
+            d_name_n = normalize_dish_name(str(meta.get("name") or ""))
+            if norm_rest_q and norm_rest_q not in r_name_n:
+                continue
+            if norm_dish_q and norm_dish_q not in d_name_n:
+                continue
+            score = 0
+            if str(meta.get("name") or "").strip().lower() == dish_q.strip().lower():
+                score += 5
+            if d_name_n == norm_dish_q:
+                score += 10
+            if norm_rest_q and r_name_n == norm_rest_q:
+                score += 10
+            if meta.get("is_open", True):
+                score += 2
+            candidates.append((score, {**meta, "dish_id": did}))
+
+        if not candidates:
+            target_label = f"{dish_q} from {rest_q}" if rest_q else dish_q
+            reply = f"I couldn't find {target_label} in your city.{keep_note}"
+            await _emit("token", {"text": reply})
+            return {"final_reply": reply, "tool_trace": trace, "replace_cart_req": None}
+
+        candidates.sort(key=lambda pair: (-pair[0], int(pair[1].get("price") or 0)))
+        chosen = candidates[0][1]
+        dish_id = str(chosen["dish_id"])
+        dish_name = str(chosen.get("name") or dish_id)
+        rest_name = str(chosen.get("restaurant_name") or "")
+
+        add_args: dict[str, Any] = {
+            "dish_id": dish_id,
+            "quantity": 1,
+            "mode": "add",
+            "replace_cart": True,
+        }
+        if state.get("session_allergens"):
+            add_args["exclude_allergens"] = list(state["session_allergens"])
+        if state.get("budget_cap") is not None:
+            add_args["budget_cap"] = state["budget_cap"]
+
+        await _emit("tool_start", {"tool": "add_to_cart", "arguments": add_args})
+        t0 = time.perf_counter()
+        a_err, a_data = await mcp_client.call_tool("add_to_cart", add_args)
+        tool_ms += int((time.perf_counter() - t0) * 1000)
+        tool_calls += 1
+        await _emit("tool_result", {"tool": "add_to_cart", "is_error": a_err, "result": a_data})
+        trace.append(
+            {"tool": "add_to_cart", "arguments": add_args, "is_error": a_err, "result": a_data}
+        )
+
+        if a_err:
+            code = str(a_data.get("code", "ERROR"))
+            friendly = customer_message_for_code(code, str(a_data.get("message", "")))
+            reply = f"Couldn't switch to {dish_name} from {rest_name}: {friendly}{keep_note}"
+            await _emit("error", {"code": code, "message": friendly})
+            await _emit("token", {"text": reply})
+            return {
+                "final_reply": reply,
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "replace_cart_req": None,
+            }
+
+        await _emit("cart", a_data)
+        updated_cards = await emit_options(
+            _make_options_ctx(
+                {**state, "cart": a_data},
+                _emit,
+                include_cart=True,
+                candidate_pool=[chosen],
+            ),
+            [chosen],
+        )
+
+        await _emit("tool_start", {"tool": "preview_order", "arguments": {}})
+        t0 = time.perf_counter()
+        p_err, p_data = await mcp_client.call_tool("preview_order", {})
+        tool_ms += int((time.perf_counter() - t0) * 1000)
+        tool_calls += 1
+        await _emit("tool_result", {"tool": "preview_order", "is_error": p_err, "result": p_data})
+        trace.append(
+            {"tool": "preview_order", "arguments": {}, "is_error": p_err, "result": p_data}
+        )
+
+        if p_err:
+            p_code = str(p_data.get("code", "ERROR"))
+            p_friendly = customer_message_for_code(p_code, str(p_data.get("message", "")))
+            reply = f"Replaced your cart with {dish_name} from {rest_name}. {p_friendly}"
+            await _emit("error", {"code": p_code, "message": p_friendly})
+            await _emit("token", {"text": reply})
+            return {
+                "cart": a_data,
+                "last_options": updated_cards,
+                "candidate_options": updated_cards,
+                "final_reply": reply,
+                "tool_trace": trace,
+                "tool_calls": tool_calls,
+                "tool_ms": tool_ms,
+                "replace_cart_req": None,
+            }
+
+        await _emit("preview", p_data)
+        reply = (
+            f"Replaced your cart with {dish_name} from {rest_name}. "
+            f"Total: ₹{p_data['total']} | ETA: {p_data['eta_minutes']} min. "
+            "Reply 'yes' or click Confirm to place your order."
+        )
+        await _emit("token", {"text": reply})
+        return {
+            "cart": a_data,
+            "pending_preview": p_data,
+            "shown_confirmation_id": str(p_data.get("confirmation_id", "")),
+            "last_options": updated_cards,
+            "candidate_options": updated_cards,
+            "final_reply": reply,
+            "tool_trace": trace,
+            "tool_calls": tool_calls,
+            "tool_ms": tool_ms,
+            "replace_cart_req": None,
         }
 
     async def prefetch_options_node(state: AgentState) -> dict[str, Any]:
@@ -2780,6 +2960,7 @@ def build_genie_graph(
         "place_order_gate",
         "pick_option",
         "clear_cart",
+        "replace_cart",
         "cap_update",
         "swap_item",
         "spiciest",
@@ -2793,6 +2974,7 @@ def build_genie_graph(
             "place_order_gate",
             "pick_option",
             "clear_cart",
+        "replace_cart",
             "cap_update",
             "swap_item",
             "spiciest",
@@ -2821,6 +3003,7 @@ def build_genie_graph(
     graph.add_node("place_order_gate", place_order_gate)
     graph.add_node("pick_option", pick_option_node)
     graph.add_node("clear_cart", clear_cart_node)
+    graph.add_node("replace_cart", replace_cart_node)
     graph.add_node("cap_update", cap_update_node)
     graph.add_node("swap_item", swap_item_node)
     graph.add_node("spiciest", spiciest_node)
@@ -2835,6 +3018,7 @@ def build_genie_graph(
     graph.add_edge("place_order_gate", END)
     graph.add_edge("pick_option", END)
     graph.add_edge("clear_cart", END)
+    graph.add_edge("replace_cart", END)
     graph.add_edge("cap_update", END)
     graph.add_edge("swap_item", END)
     graph.add_edge("spiciest", END)

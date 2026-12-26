@@ -265,6 +265,13 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "text": "mildly spicy options with soy under 500",
             "expect": {"diet_ok": True, "no_allergen": True, "refuse_or_alternative": True},
         },
+        {
+            "id": "adv_replace_cart_with_dish",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "add a veg dish from any restaurant",
+            "follow_up": "replace cart with paneer butter masala from chaat house 49",
+            "expect": {"diet_ok": True},
+        },
     ]
 
 

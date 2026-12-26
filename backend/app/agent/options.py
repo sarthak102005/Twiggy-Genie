@@ -35,8 +35,48 @@ _ORDINAL_PICK_RE = re.compile(
 )
 
 _CANCEL_RE = re.compile(
-    r"^\s*(?:cancel|cancel\s+(?:my\s+)?(?:order|cart)|clear\s+cart|empty\s+cart|never\s*mind)[.!\s]*$",
+    r"^\s*(?:cancel|cancel\s+(?:my\s+)?(?:order|cart)|"
+    r"clear\s+(?:my\s+|the\s+)?cart|"
+    r"empty\s+(?:my\s+|the\s+)?cart|"
+    r"remove\s+everything|start\s+over|"
+    r"cart\s+(?:khali|saaf)\s+karo|cart\s+hatao|"
+    r"never\s*mind)[.!\s]*$",
     re.IGNORECASE,
+)
+
+_REPLACE_AND_ADD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "clear cart and add X from Y" / "empty my cart and add X"
+    re.compile(
+        r"(?:clear|empty)\s+(?:my\s+|the\s+)?cart\s+(?:and|then)\s+(?:add|order|get|put)\s+(.+)",
+        re.IGNORECASE,
+    ),
+    # "replace cart with X from Y" / "replace my cart with X"
+    re.compile(
+        r"replace\s+(?:my\s+|the\s+)?cart\s+with\s+(.+)",
+        re.IGNORECASE,
+    ),
+    # "switch to X from Y"
+    re.compile(
+        r"switch\s+(?:my\s+cart\s+|cart\s+)?to\s+(.+)",
+        re.IGNORECASE,
+    ),
+    # "instead add X from Y"
+    re.compile(
+        r"\binstead\s+(?:add|order|get)\s+(.+)",
+        re.IGNORECASE,
+    ),
+    # Hinglish: "cart badal ke X daalo" / "cart khali karke X add karo" / "cart hata ke X daalo"
+    re.compile(
+        r"cart\s+(?:badal\s+ke|badalke|khali\s+kar\s*ke|khali\s+karke|hata\s+ke|hatake|"
+        r"saaf\s+kar\s*ke|saaf\s+karke)\s+(.+?)"
+        r"(?:\s+(?:daalo|dalo|daal\s+do|dal\s+do|add\s+karo|rakh\s+do))?$",
+        re.IGNORECASE,
+    ),
+    # "X from Y instead"
+    re.compile(
+        r"^\s*(?:add\s+|order\s+|get\s+)?(.+?\s+from\s+.+?)\s+instead\s*[.!?]*$",
+        re.IGNORECASE,
+    ),
 )
 
 _QTY_RE = re.compile(
@@ -189,6 +229,32 @@ def resolve_option_pick(
 def is_cancel_command(text: str) -> bool:
     """Detect simple cancel/clear cart commands for deterministic & no-LLM handling."""
     return bool(_CANCEL_RE.match(text))
+
+
+def extract_replace_and_add(text: str) -> tuple[str, str | None] | None:
+    """Parse explicit replace-cart-and-add commands into (dish_query, restaurant_query).
+
+    Only explicit replace/clear-and-add/switch wording matches. A plain 'add X from Y'
+    returns None so DIFFERENT_RESTAURANT protection still applies.
+    """
+    cleaned = re.sub(r"[.!?,]+$", "", (text or "").strip())
+    if not cleaned:
+        return None
+    for pat in _REPLACE_AND_ADD_PATTERNS:
+        m = pat.search(cleaned)
+        if not m:
+            continue
+        body = m.group(1).strip()
+        if not body:
+            continue
+        m_from = re.match(r"(.+?)\s+from\s+(.+)$", body, re.IGNORECASE)
+        if m_from:
+            dish_q = m_from.group(1).strip()
+            rest_q = m_from.group(2).strip()
+            if dish_q:
+                return dish_q, rest_q or None
+        return body, None
+    return None
 
 
 def format_options_for_prompt(options: list[dict[str, Any]]) -> str:

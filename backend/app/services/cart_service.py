@@ -231,24 +231,29 @@ def add_to_cart(
         dish_allergens=dish.allergens or [],
     )
 
-    # One restaurant per cart
+    # One restaurant per cart (validate BEFORE mutating or deleting anything)
     existing_pairs = _load_cart_items_with_dishes(db, cart.id)
-    if existing_pairs and cart.restaurant_id and cart.restaurant_id != restaurant.id:
-        if not replace_cart:
-            raise TwiggyError(
-                ErrorCode.DIFFERENT_RESTAURANT,
-                "Your cart already has items from a different restaurant.",
-                "Ask the user before passing replace_cart=True to switch restaurants.",
-                status_code=409,
-            )
-        # Clear existing items to replace
-        for item, _ in existing_pairs:
-            db.delete(item)
-        db.flush()
-        existing_pairs = []
+    replacing_restaurant = bool(
+        existing_pairs and cart.restaurant_id and cart.restaurant_id != restaurant.id
+    )
+    if replacing_restaurant and not replace_cart:
+        existing_rest = db.get(Restaurant, cart.restaurant_id) if cart.restaurant_id else None
+        existing_name = existing_rest.name if existing_rest else "another restaurant"
+        msg = (
+            f"Your cart has items from {existing_name}. "
+            f"Say 'replace cart with {dish.name} from {restaurant.name}' to switch, "
+            "or 'clear cart' to start over."
+        )
+        raise TwiggyError(
+            ErrorCode.DIFFERENT_RESTAURANT,
+            msg,
+            msg,
+            status_code=409,
+        )
 
-    # Compute projected total and check hard budget_cap BEFORE committing
-    existing_map = {item.dish_id: (item, d) for item, d in existing_pairs}
+    # Compute projected total and check hard budget_cap BEFORE deleting old items or committing
+    effective_pairs = [] if replacing_restaurant else existing_pairs
+    existing_map = {item.dish_id: (item, d) for item, d in effective_pairs}
     if dish.id in existing_map:
         cur_item, _ = existing_map[dish.id]
         new_qty = cur_item.quantity + quantity if mode == "add" else quantity
@@ -268,6 +273,12 @@ def add_to_cart(
         d.price * it.quantity for did, (it, d) in existing_map.items() if did != dish.id
     )
     check_budget_cap_or_raise(projected_total, effective_budget_cap)
+
+    # All policy checks passed — now safe to clear old items when replacing cart.
+    if replacing_restaurant:
+        for item, _ in existing_pairs:
+            db.delete(item)
+        db.flush()
 
     # Apply mutation
     cart.restaurant_id = restaurant.id

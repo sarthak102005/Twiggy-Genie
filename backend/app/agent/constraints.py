@@ -264,36 +264,63 @@ def strip_dish_filler(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip(" .,!?")
 
 
+_ORDINAL_OR_PICK_RE = re.compile(
+    r"^\s*(?:the\s+|option\s+|number\s+|#\s*)?"
+    r"(?:1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth|\d+)(?:\s+one)?\s*[.!?]*$"
+    r"|\badd\s+D\d{3,5}\b",
+    re.IGNORECASE,
+)
+_REF_EDIT_ORDER_RE = re.compile(
+    r"\b(?:make\s+it\s+(?:two|three|four|five|\d+)|double\s+it|one\s+more|another\s+one|"
+    r"remove\s+it|increase\s+it|decrease\s+it)\b",
+    re.IGNORECASE,
+)
+_HINGLISH_ORDER_RE = re.compile(
+    r"\b(?:chahiye|de\s*do|dedo|dena|la\s*do|lado|bhej\s*do|bhejdo|manga\s*do|mangado|"
+    r"mangao|daal\s*do|daalo|dalo|lagao|laga\s*do)\b",
+    re.IGNORECASE,
+)
 _ORDER_INTENT_RE = re.compile(
     r"\b(?:order|get\s+me|i\s+want|i'?d\s+like|i\s+would\s+like|add|buy|book|give\s+me|"
     r"pack|send|pick|choose|select|replace|swap|change|switch|cancel|clear|empty|confirm|"
     r"yes|haan|han|place\s+it|for\s+(?:two|three|four|five|\d+)|"
-    r"\d+\s*(?:plates?|orders?|pcs|pieces|bowls?|x))\b"
+    r"\d+\s*(?:plates?|orders?|pcs|pieces|bowls?|x)|please)\b"
     r"|\b\S+\s+from\s+\S+\b",
     re.IGNORECASE,
 )
 _BROWSE_INTENT_RE = re.compile(
     r"\b(?:options?|show|suggest|recommend|what'?s\s+available|whats\s+available|"
-    r"available|any|browse|list|menu|batao|bataao|dikhao|dikhado|find)\b",
+    r"what\s+[^.?!]{0,30}\bdo\s+you\s+have|"
+    r"available|any|ideas?|kya\s+hai|dikhao|dikhado|batao|bataao|browse|list|menu)\b",
     re.IGNORECASE,
 )
 
 
 def is_browse_only_intent(text: str) -> bool:
-    """Return True for BROWSE turns where add_to_cart and preview_order must be blocked.
+    """Classify BROWSE vs ORDER using explicit rules only (no word-count heuristic).
 
-    ORDER intent (explicit order verbs, quantities, 'X from Y') returns False.
-    BROWSE intent ('options', 'show', 'suggest', bare 1-3 word dish/cuisine queries) returns True.
+    - Deterministic picks (card clicks `add D...`, ordinals, bare numbers), referent edits,
+      swap/replace/clear/switch/cancel/confirm, and Hinglish order verbs -> False (ORDER).
+    - Explicit browse words (`options`, `show`, `suggest`, `recommend`, `what's available`,
+      `any`, `ideas`, `kya hai`, `dikhao`, `batao`) win regardless of length -> True (BROWSE).
+    - Explicit order wording (`order`, `get me`, `I want`, `add`, `buy`, `book`, `X please`,
+      quantities, `for two/three/N`, `X from Y`) -> False (ORDER).
+    - Anything with no order wording defaults to True (BROWSE / cards-first).
     """
     cleaned = (text or "").strip()
     if not cleaned:
+        return True
+    if _ORDINAL_OR_PICK_RE.search(cleaned):
         return False
-    if _ORDER_INTENT_RE.search(cleaned):
+    if _REF_EDIT_ORDER_RE.search(cleaned):
+        return False
+    if _HINGLISH_ORDER_RE.search(cleaned):
         return False
     if _BROWSE_INTENT_RE.search(cleaned):
         return True
-    words = [w for w in re.findall(r"[a-zA-Z]+", cleaned) if w]
-    return 1 <= len(words) <= 3
+    if _ORDER_INTENT_RE.search(cleaned):
+        return False
+    return True
 
 
 _INCLUDE_CLAUSE_RE = re.compile(

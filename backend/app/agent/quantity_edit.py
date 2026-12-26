@@ -57,8 +57,8 @@ _DOUBLE_RE = re.compile(
 )
 _ADD_MORE_RE = re.compile(
     rf"\b(?:add|give(?:\s+me)?)\s+({_NUM_TOK})\s+more\b"
-    rf"|\b({_NUM_TOK})\s+(?:more|aur)\b"
-    r"|\b(?:another(?:\s+one)?)\b",
+    rf"|^\s*({_NUM_TOK})\s+(?:more|aur)\s*[.!?]*$"
+    r"|^\s*(?:another(?:\s+one)?|one\s+more)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _SET_NAMED_RE = re.compile(

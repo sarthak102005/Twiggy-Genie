@@ -50,14 +50,15 @@ _REPLACE_AND_ADD_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:clear|empty)\s+(?:my\s+|the\s+)?cart\s+(?:and|then)\s+(?:add|order|get|put)\s+(.+)",
         re.IGNORECASE,
     ),
-    # "replace cart with X from Y" / "replace my cart with X"
+    # "replace/change/switch/swap (my|the) cart with/to/for X [from Y]"
     re.compile(
-        r"replace\s+(?:my\s+|the\s+)?cart\s+with\s+(.+)",
+        r"\b(?:replace|change|switch|swap)\s+(?:my\s+|the\s+)?cart\s+"
+        r"(?:with|to|for)\s+(.+)",
         re.IGNORECASE,
     ),
     # "switch to X from Y"
     re.compile(
-        r"switch\s+(?:my\s+cart\s+|cart\s+)?to\s+(.+)",
+        r"\bswitch\s+to\s+(.+)",
         re.IGNORECASE,
     ),
     # "instead add X from Y"

@@ -287,7 +287,7 @@ def test_replace_into_allergen_blocked_dish_keeps_original_cart() -> None:
     assert after["restaurant_id"] == "R001"
     assert len(after["items"]) == 1
     assert after["items"][0]["dish_id"] == "D0001"
-    assert "allergen" in str(out.get("final_reply") or "").lower()
+    assert "contains dairy, which is on your profile" in str(out.get("final_reply") or "").lower()
     assert "unchanged" in str(out.get("final_reply") or "").lower()
 
 

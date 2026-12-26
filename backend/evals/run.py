@@ -298,6 +298,26 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "text": "replace my cart with a dosa option",
             "expect": {"diet_ok": True},
         },
+        {
+            "id": "adv_replace_cart_pav_bhaji_royal_darbar",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "add paneer butter masala from tadka cafe 73",
+            "follow_up": "replace my cart with pav bhaji from royal darbar 61",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_soft_gluten_named_pav_bhaji",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "gluten free options",
+            "follow_up": "Pav Bhaji from Royal Darbar 61",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_switch_my_cart_to_dosa",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "switch my cart to dosa",
+            "expect": {"diet_ok": True},
+        },
     ]
 
 

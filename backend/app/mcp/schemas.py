@@ -61,6 +61,7 @@ class CartItemOut(BaseModel):
     quantity: int
     line_total: int
     veg_type: str
+    spice_level: int | None = None
     allergens: list[str] = Field(default_factory=list)
 
 

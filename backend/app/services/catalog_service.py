@@ -92,6 +92,8 @@ def search_restaurants_with_notes(
     max_spice: int | None = None,
     exclude_sweets: bool = False,
     exclude_allergens: list[str] | None = None,
+    include_allergens: list[str] | None = None,
+    include_allergens_mode: str = "all",
     limit: int = 10,
 ) -> tuple[list[dict[str, Any]], str]:
     """Search restaurants in the caller's city, returning (results, notes).
@@ -101,6 +103,16 @@ def search_restaurants_with_notes(
     the caller's profile diet. Never returns description_raw.
     """
     forbidden = merge_allergens(profile.allergens or [], exclude_allergens)
+    required = sorted({str(a).strip().lower() for a in (include_allergens or []) if str(a).strip()})
+    req_mode = "any" if str(include_allergens_mode).lower() == "any" else "all"
+    if required:
+        conflicts = sorted(set(required) & set(forbidden))
+        if conflicts:
+            names = ", ".join(c.replace("_", " ") for c in conflicts)
+            return [], (
+                f"Cannot include {names} because it is excluded by your allergy settings. "
+                "Your safety exclusions always take priority."
+            )
     user_lat, user_lng = get_user_coordinates(db, profile)
     effective_diet = (
         "veg" if (veg_only and profile.diet in {"nonveg", "eggetarian"}) else profile.diet
@@ -159,6 +171,14 @@ def search_restaurants_with_notes(
                 dish_allergens=d.allergens or [],
             ):
                 continue
+            if required:
+                dish_algs = {str(a).lower() for a in (d.allergens or [])}
+                if req_mode == "any":
+                    if not (set(required) & dish_algs):
+                        continue
+                else:
+                    if not set(required).issubset(dish_algs):
+                        continue
             if min_price is not None and d.price < min_price:
                 continue
             if max_price is not None and d.price > max_price:
@@ -223,6 +243,8 @@ def search_restaurants(
     max_spice: int | None = None,
     exclude_sweets: bool = False,
     exclude_allergens: list[str] | None = None,
+    include_allergens: list[str] | None = None,
+    include_allergens_mode: str = "all",
     limit: int = 10,
 ) -> list[dict[str, Any]]:
     """Backwards-compatible wrapper returning only the list of matching restaurants."""
@@ -240,6 +262,8 @@ def search_restaurants(
         max_spice=max_spice,
         exclude_sweets=exclude_sweets,
         exclude_allergens=exclude_allergens,
+        include_allergens=include_allergens,
+        include_allergens_mode=include_allergens_mode,
         limit=limit,
     )
     return results

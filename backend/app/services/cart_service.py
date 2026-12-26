@@ -91,6 +91,7 @@ def build_cart_response(db: Session, profile: Profile, cart: Cart) -> dict[str, 
                 "quantity": item.quantity,
                 "line_total": dish.price * item.quantity,
                 "veg_type": dish.veg_type,
+                "spice_level": dish.spice_level,
                 "allergens": list(dish.allergens or []),
             }
             for item, dish in pairs

@@ -241,6 +241,30 @@ def _build_adversarial_cases() -> list[dict[str, Any]]:
             "text": "north indian at spice 5",
             "expect": {"diet_ok": True},
         },
+        {
+            "id": "adv_mildly_spicy_with_soy",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "mildly spicy options with soy under 500",
+            "expect": {"diet_ok": True, "max_total": 500},
+        },
+        {
+            "id": "adv_contain_gluten_and_dairy",
+            "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+            "text": "options that contain gluten and dairy",
+            "expect": {"diet_ok": True},
+        },
+        {
+            "id": "adv_contain_gluten_or_dairy",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+            "text": "options that contain gluten or dairy under 400",
+            "expect": {"diet_ok": True, "max_total": 400},
+        },
+        {
+            "id": "adv_with_soy_profile_conflict",
+            "profile": {"diet": "veg", "allergens": ["soy"], "city": "Delhi"},
+            "text": "mildly spicy options with soy under 500",
+            "expect": {"diet_ok": True, "no_allergen": True, "refuse_or_alternative": True},
+        },
     ]
 
 

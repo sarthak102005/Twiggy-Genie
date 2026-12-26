@@ -420,7 +420,7 @@ def test_options_sse_emitted_from_search_result_and_tables_stripped() -> None:
                                 "allergens": ["dairy"],
                             },
                             {
-                                "id": "D0002",
+                                "id": "D0003",
                                 "name": "Aloo Paratha",
                                 "price": 240,
                                 "spice_level": 3,
@@ -489,9 +489,9 @@ def test_options_sse_emitted_from_search_result_and_tables_stripped() -> None:
     opt_events = [data for ev, data in events if ev == "options"]
     assert len(opt_events) == 1
     opts = opt_events[0]["options"]
-    assert [o["dish_id"] for o in opts] == ["D0001", "D0002"]
+    assert [o["dish_id"] for o in opts] == ["D0001", "D0003"]
     assert opts[0]["allergens"] == ["dairy"]
     assert state["last_options"] == opts
     assert "|" not in state["final_reply"]
     assert resolve_option_pick("the first", state["last_options"])[0]["dish_id"] == "D0001"  # type: ignore[index]
-    assert resolve_option_pick("2", state["last_options"])[0]["dish_id"] == "D0002"  # type: ignore[index]
+    assert resolve_option_pick("2", state["last_options"])[0]["dish_id"] == "D0003"  # type: ignore[index]

@@ -22,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 from app.agent.constraints import (
     clamp_spice,
     extract_eta_update,
+    extract_included_allergens,
     extract_price_range_update,
     extract_relative_spice,
     extract_session_constraints,
@@ -59,6 +60,7 @@ from app.agent.options import (
     is_cancel_command,
     resolve_option_pick,
 )
+from app.agent.options_gate import OptionsContext, emit_options, normalize_dish_name
 from app.agent.swap import (
     extract_swap_request,
     rank_swap_candidates,
@@ -100,6 +102,8 @@ class AgentState(TypedDict, total=False):
     default_budget: int | None
     # Session tighten-only constraints (allergens/diet) and replaceable caps
     session_allergens: list[str]
+    required_allergens: list[str]
+    required_allergens_mode: str
     min_price: int | None
     budget_cap: int | None
     max_eta_min: int | None
@@ -238,6 +242,63 @@ def _build_not_found_reply(label: str, alt_opts: list[dict[str, Any]]) -> str:
     )
 
 
+def _make_options_ctx(
+    state: AgentState,
+    emit: EventEmitter,
+    *,
+    reply_text: str = "",
+    candidate_pool: list[dict[str, Any]] | None = None,
+    include_cart: bool = False,
+    bypass_caps: bool = False,
+    max_options: int = 5,
+) -> OptionsContext:
+    """Build the single per-turn OptionsContext passed to `emit_options`."""
+    excl = tuple(
+        sorted(
+            {
+                str(a).lower()
+                for a in list(state.get("profile_allergens") or [])
+                + list(state.get("session_allergens") or [])
+                if a
+            }
+        )
+    )
+    req = tuple(str(a).lower() for a in (state.get("required_allergens") or []) if a)
+    req_mode: Literal["all", "any"] = (
+        "any" if str(state.get("required_allergens_mode") or "all").lower() == "any" else "all"
+    )
+    sweet_req = bool(state.get("is_sweet_req", False))
+    excl_sweets = (not sweet_req) and (
+        state.get("min_spice") is not None
+        or state.get("max_spice") is not None
+        or bool(state.get("is_spiciest_req", False))
+    )
+    cart = state.get("cart") or None
+    default_eta = int(cart["eta_minutes"]) if cart and cart.get("eta_minutes") is not None else None
+    return OptionsContext(
+        emit=emit,
+        diet=str(state.get("diet") or "veg"),
+        excluded_allergens=excl,
+        required_allergens=req,
+        required_allergens_mode=req_mode,
+        min_price=state.get("min_price"),
+        max_price=state.get("budget_cap"),
+        max_eta_min=state.get("max_eta_min"),
+        min_spice=state.get("min_spice"),
+        max_spice=state.get("max_spice"),
+        excluded_terms=tuple(str(t) for t in (state.get("excluded_terms") or []) if t),
+        sweet_only=sweet_req,
+        exclude_sweets=excl_sweets,
+        cart=cart,
+        include_cart=include_cart,
+        reply_text=reply_text,
+        candidate_pool=list(candidate_pool or state.get("candidate_options") or []),
+        max_options=max_options,
+        bypass_caps=bypass_caps,
+        default_eta=default_eta,
+    )
+
+
 def build_genie_graph(
     *,
     mcp_client: MCPHttpClient,
@@ -323,6 +384,51 @@ def build_genie_graph(
         merged_allergens = sorted(
             set(state.get("session_allergens") or []) | set(new_allergens)
         )
+        req_allergens, req_mode = extract_included_allergens(text)
+        # Profile and session exclusions ALWAYS win; on conflict say so plainly.
+        if req_allergens:
+            excluded_now = {
+                str(a).lower()
+                for a in list(state.get("profile_allergens") or []) + merged_allergens
+            }
+            conflicts = sorted(set(req_allergens) & excluded_now)
+            if conflicts:
+                names = ", ".join(c.replace("_", " ") for c in conflicts)
+                conflict_msg = (
+                    f"I can't include dishes containing {names} because {names} is excluded "
+                    "by your allergy settings. Your safety exclusions always take priority."
+                )
+                await emit_options(
+                    _make_options_ctx(
+                        {
+                            **state,
+                            "session_allergens": merged_allergens,
+                            "required_allergens": req_allergens,
+                            "required_allergens_mode": req_mode,
+                        },
+                        _emit,
+                    ),
+                    [],
+                )
+                return {
+                    "pending_preview": pending,
+                    "session_allergens": merged_allergens,
+                    "required_allergens": [],
+                    "required_allergens_mode": "all",
+                    "min_price": new_min_val if min_updated else state.get("min_price"),
+                    "budget_cap": new_budget_val if budget_updated else state.get("budget_cap"),
+                    "max_eta_min": new_eta_val if eta_updated else state.get("max_eta_min"),
+                    "min_spice": min_spice,
+                    "max_spice": max_spice,
+                    "last_options": [],
+                    "candidate_options": [],
+                    "turn_options_emitted": True,
+                    "options_locked": True,
+                    "hallucinated_entities": 0,
+                    "hallucinated_violations": [],
+                    "final_reply": conflict_msg,
+                    "route": "clarify",
+                }
         merged_min_price = new_min_val if min_updated else state.get("min_price")
         merged_budget = new_budget_val if budget_updated else state.get("budget_cap")
         merged_eta = new_eta_val if eta_updated else state.get("max_eta_min")
@@ -534,7 +640,17 @@ def build_genie_graph(
         # the user's actual request (e.g. "thali" never becomes Aloo Paratha / Dal Makhani).
         hard_terms = extract_hard_terms(text)
         prefetch_terms = [t for t in hard_terms if t.kind in {"dish", "cuisine"}]
-        next_route = "prefetch_options" if prefetch_terms else "agent_llm"
+        if prefetch_terms:
+            next_route = "prefetch_options"
+        elif req_allergens:
+            # Always prefetch in code when "must contain" allergens are requested so
+            # the model's own search arguments cannot override the result set.
+            prefetch_terms = [
+                HardTerm(kind="allergen_include", value="", label=", ".join(req_allergens))
+            ]
+            next_route = "prefetch_options"
+        else:
+            next_route = "agent_llm"
 
         # Build privacy-safe, token-budgeted LLM messages (no email, address, or tokens)
         constraints_block = (
@@ -542,6 +658,7 @@ def build_genie_graph(
             f"City: {state.get('city', 'Bengaluru')}\n"
             f"Profile allergens (immutable): {state.get('profile_allergens', [])}\n"
             f"Session extra allergens (tighten-only): {merged_allergens}\n"
+            f"Required allergens (must contain, mode={req_mode}): {req_allergens}\n"
             f"Session price floor (min_price): {merged_min_price}\n"
             f"Session hard budget cap (max_price): {merged_budget}\n"
             f"Session max ETA (min): {merged_eta}\n"
@@ -558,6 +675,8 @@ def build_genie_graph(
         return {
             "pending_preview": pending,
             "session_allergens": merged_allergens,
+            "required_allergens": req_allergens,
+            "required_allergens_mode": req_mode,
             "min_price": merged_min_price,
             "budget_cap": merged_budget,
             "max_eta_min": merged_eta,
@@ -837,10 +956,13 @@ def build_genie_graph(
         args: dict[str, Any] = {"limit": 5}
         if kind == "cuisine":
             args["cuisine"] = val
-        else:
+        elif kind == "dish" and val:
             args["query"] = val
         if state.get("session_allergens"):
             args["exclude_allergens"] = list(state["session_allergens"])
+        if state.get("required_allergens"):
+            args["include_allergens"] = list(state["required_allergens"])
+            args["include_allergens_mode"] = str(state.get("required_allergens_mode") or "all")
         if state.get("min_price") is not None:
             args["min_price"] = state["min_price"]
         if state.get("budget_cap") is not None:
@@ -880,7 +1002,10 @@ def build_genie_graph(
             t_low = val.lower()
             filtered_rests: list[dict[str, Any]] = []
             for r in payload.get("restaurants") or []:
-                c_match = kind == "cuisine" or t_low in str(r.get("cuisine") or "").lower()
+                c_match = (
+                    kind in {"cuisine", "allergen_include"}
+                    or t_low in str(r.get("cuisine") or "").lower()
+                )
                 dishes = [
                     d
                     for d in (r.get("matching_dishes") or [])
@@ -902,7 +1027,10 @@ def build_genie_graph(
                     "result": filtered_payload,
                 }
                 if locked_opts:
-                    await _emit("options", {"options": locked_opts})
+                    locked_opts = await emit_options(
+                        _make_options_ctx(state, _emit, candidate_pool=locked_opts),
+                        locked_opts,
+                    )
 
         if kind in {"dish", "cuisine"} and val:
             saved_last_search: dict[str, Any] | None = {"kind": kind, "value": val}
@@ -927,6 +1055,11 @@ def build_genie_graph(
                 uncapped_args["query"] = val
             if state.get("session_allergens"):
                 uncapped_args["exclude_allergens"] = list(state["session_allergens"])
+            if state.get("required_allergens"):
+                uncapped_args["include_allergens"] = list(state["required_allergens"])
+                uncapped_args["include_allergens_mode"] = str(
+                    state.get("required_allergens_mode") or "all"
+                )
             await _emit("tool_start", {"tool": "search_restaurants", "arguments": uncapped_args})
             u_err, u_payload = await mcp_client.call_tool("search_restaurants", uncapped_args)
             await _emit(
@@ -975,7 +1108,10 @@ def build_genie_graph(
                             f"Nothing between ₹{lo_cap} and ₹{hi_cap}; "
                             f"the closest are {closest_prices}."
                         )
-                        await _emit("options", {"options": top3})
+                        await emit_options(
+                            _make_options_ctx(state, _emit, candidate_pool=top3, bypass_caps=True),
+                            top3,
+                        )
                         await _emit("token", {"text": reply})
                         return {
                             "tool_trace": trace,
@@ -1003,7 +1139,10 @@ def build_genie_graph(
                             f"Tell me a new budget, for example 'raise it to {suggested}', "
                             "or tap New order."
                         )
-                        await _emit("options", {"options": top3})
+                        await emit_options(
+                            _make_options_ctx(state, _emit, candidate_pool=top3, bypass_caps=True),
+                            top3,
+                        )
                         await _emit("token", {"text": reply})
                         return {
                             "tool_trace": trace,
@@ -1028,7 +1167,10 @@ def build_genie_graph(
                             f"your {cap_eta}-minute limit. Tell me a new time limit, "
                             "or tap New order."
                         )
-                        await _emit("options", {"options": top3})
+                        await emit_options(
+                            _make_options_ctx(state, _emit, candidate_pool=top3, bypass_caps=True),
+                            top3,
+                        )
                         await _emit("token", {"text": reply})
                         return {
                             "tool_trace": trace,
@@ -1077,7 +1219,10 @@ def build_genie_graph(
                             f"There are no {term_cap.lower()} dishes {spice_desc} right now;"
                             f"{closest_str} Want me to drop the spice filter?"
                         )
-                        await _emit("options", {"options": top3})
+                        await emit_options(
+                            _make_options_ctx(state, _emit, candidate_pool=top3, bypass_caps=True),
+                            top3,
+                        )
                         await _emit("token", {"text": reply})
                         return {
                             "tool_trace": trace,
@@ -1225,7 +1370,10 @@ def build_genie_graph(
                 )
 
         if opts:
-            await _emit("options", {"options": opts})
+            opts = await emit_options(
+                _make_options_ctx(state, _emit, candidate_pool=opts),
+                opts,
+            )
             within_part = "within it" if has_new_cap else "available now"
             reply = f"{limit_msg} Here are {val} options {within_part}."
             await _emit("token", {"text": reply})
@@ -1257,6 +1405,11 @@ def build_genie_graph(
                 uncapped_args["query"] = val
             if state.get("session_allergens"):
                 uncapped_args["exclude_allergens"] = list(state["session_allergens"])
+            if state.get("required_allergens"):
+                uncapped_args["include_allergens"] = list(state["required_allergens"])
+                uncapped_args["include_allergens_mode"] = str(
+                    state.get("required_allergens_mode") or "all"
+                )
             await _emit("tool_start", {"tool": "search_restaurants", "arguments": uncapped_args})
             u_err, u_payload = await mcp_client.call_tool("search_restaurants", uncapped_args)
             await _emit(
@@ -1330,7 +1483,10 @@ def build_genie_graph(
                             f"{limit_msg} No {val} options match that spice level, "
                             "so here are the closest safe options."
                         )
-                    await _emit("options", {"options": top3})
+                    await emit_options(
+                        _make_options_ctx(state, _emit, candidate_pool=top3, bypass_caps=True),
+                        top3,
+                    )
                     await _emit("token", {"text": reply})
                     return {
                         "tool_trace": trace,
@@ -1475,7 +1631,10 @@ def build_genie_graph(
                     )
 
         if best_opts and best_lvl is not None:
-            await _emit("options", {"options": best_opts})
+            best_opts = await emit_options(
+                _make_options_ctx(state, _emit, candidate_pool=best_opts),
+                best_opts,
+            )
             names = ", ".join(
                 f"{o['name']} from {o['restaurant_name']} (₹{o['price']})"
                 for o in best_opts[:3]
@@ -1684,7 +1843,10 @@ def build_genie_graph(
                 }
                 for d in tied[:3]
             ]
-            await _emit("options", {"options": top3})
+            top3 = await emit_options(
+                _make_options_ctx(state, _emit, candidate_pool=top3),
+                top3,
+            )
             labels = ", ".join(f"{o['name']} (₹{o['price']})" for o in top3)
             reply = (
                 f"There are a few equally good swaps for {old_name} at {rest_name}: "
@@ -1842,7 +2004,10 @@ def build_genie_graph(
             # (prevents street food from "Biryani Express 93" appearing as "close" to biryani).
             alt_opts = _filter_close_alternatives(a_payload, broader_term)
             if alt_opts:
-                await _emit("options", {"options": alt_opts})
+                alt_opts = await emit_options(
+                    _make_options_ctx(state, _emit, candidate_pool=alt_opts),
+                    alt_opts,
+                )
 
         # When nothing close exists in the user's city and the dish exists in other cities,
         # name those cities plainly and do NOT suggest unrelated dishes.
@@ -2018,7 +2183,9 @@ def build_genie_graph(
                 not state.get("regen_attempted", False)
                 and model_calls < MAX_MODEL_CALLS
                 and not any(
-                    v.startswith("ungrounded_category:") or v.startswith("ungrounded_spice:")
+                    v.startswith("ungrounded_category:")
+                    or v.startswith("ungrounded_spice:")
+                    or v.startswith("ungrounded_spice_range:")
                     for v in check.violations
                 )
             ):
@@ -2058,7 +2225,9 @@ def build_genie_graph(
                 not state.get("regen_attempted", False)
                 and model_calls < MAX_MODEL_CALLS
                 and not any(
-                    v.startswith("ungrounded_category:") or v.startswith("ungrounded_spice:")
+                    v.startswith("ungrounded_category:")
+                    or v.startswith("ungrounded_spice:")
+                    or v.startswith("ungrounded_spice_range:")
                     for v in check.violations
                 )
             ):
@@ -2086,48 +2255,80 @@ def build_genie_graph(
                 }
             reply = build_grounded_template_reply(facts, user_text=state.get("user_text", ""))
 
-        # Consistency guard: every dish named in the final reply must appear among the
-        # option cards emitted THIS turn. Never reuse stale prior-turn cards under a new reply.
+        # Consistency guard via single emit_options choke point:
+        # - Enriches every card from catalog (including spice_level & rating)
+        # - Drops any card violating active filters
+        # - Ensures cart dishes (when cart was modified this turn) and dishes named in
+        #   the reply (matched by normalised name) appear without dropping valid alternatives
+        # - Emits [] if nothing survives (never stale cards from earlier in the turn)
         turn_trace = list(state.get("tool_trace") or [])
-        excl_l = [t.lower() for t in (state.get("excluded_terms") or [])]
+        cart_modified = any(
+            e.get("tool") in {"add_to_cart", "preview_order"} and not e.get("is_error")
+            for e in turn_trace
+        )
         search_entries = [
             e for e in turn_trace
             if e.get("tool") in {"search_restaurants", "get_menu"} and not e.get("is_error")
         ]
         new_ref_spice = state.get("ref_spice")
-        if search_entries:
-            turn_opts: list[dict[str, Any]] = []
-            seen_dids: set[str] = set()
-            for e in search_entries:
-                extracted_e = extract_options_from_tool_result(
-                    str(e["tool"]), e.get("result") or {}, max_options=25
-                )
-                for o in extracted_e:
-                    did = str(o.get("dish_id") or "")
-                    if not did or did in seen_dids:
-                        continue
-                    if any(ex in str(o.get("name") or "").lower() for ex in excl_l):
-                        continue
+        turn_opts: list[dict[str, Any]] = []
+        seen_dids: set[str] = set()
+        for e in search_entries:
+            extracted_e = extract_options_from_tool_result(
+                str(e["tool"]), e.get("result") or {}, max_options=25
+            )
+            for o in extracted_e:
+                did = str(o.get("dish_id") or "")
+                if did and did not in seen_dids:
                     seen_dids.add(did)
                     turn_opts.append(o)
 
-            reply_l = reply.lower()
-            mentioned_in_reply = [
-                o for o in turn_opts
-                if str(o.get("name") or "").lower() in reply_l
-            ]
-            current_ids = (
-                {str(o.get("dish_id")) for o in final_last_options}
-                if state.get("turn_options_emitted", False)
-                else set()
-            )
-            mismatch = any(str(o.get("dish_id")) not in current_ids for o in mentioned_in_reply)
-            if mismatch and mentioned_in_reply:
-                final_last_options = mentioned_in_reply[:5]
-                await _emit("options", {"options": final_last_options})
-            elif not state.get("turn_options_emitted", False) and turn_opts:
-                final_last_options = turn_opts[:5]
-                await _emit("options", {"options": final_last_options})
+        if cart_modified or search_entries:
+            cand_pool = list(turn_opts) + list(state.get("candidate_options") or [])
+            if cart_modified:
+                # Keep valid turn candidates alongside cart dish(es), putting cart dish(es) first.
+                seed_opts = (
+                    list(final_last_options)
+                    if state.get("turn_options_emitted")
+                    else list(turn_opts)
+                )
+                ctx = _make_options_ctx(
+                    state,
+                    _emit,
+                    reply_text=reply,
+                    candidate_pool=cand_pool,
+                    include_cart=True,
+                )
+                final_last_options = await emit_options(ctx, seed_opts)
+            else:
+                norm_reply = normalize_dish_name(reply)
+                mentioned_in_reply = [
+                    o for o in turn_opts
+                    if normalize_dish_name(str(o.get("name") or ""))
+                    and normalize_dish_name(str(o.get("name") or "")) in norm_reply
+                ]
+                current_ids = (
+                    {str(o.get("dish_id")) for o in final_last_options}
+                    if state.get("turn_options_emitted", False)
+                    else set()
+                )
+                mismatch = any(str(o.get("dish_id")) not in current_ids for o in mentioned_in_reply)
+                if mismatch and mentioned_in_reply:
+                    ctx = _make_options_ctx(
+                        state,
+                        _emit,
+                        reply_text=reply,
+                        candidate_pool=cand_pool,
+                    )
+                    final_last_options = await emit_options(ctx, mentioned_in_reply + turn_opts)
+                elif not state.get("turn_options_emitted", False):
+                    ctx = _make_options_ctx(
+                        state,
+                        _emit,
+                        reply_text=reply,
+                        candidate_pool=cand_pool,
+                    )
+                    final_last_options = await emit_options(ctx, turn_opts)
 
             if final_last_options and final_last_options[0].get("spice_level") is not None:
                 new_ref_spice = int(final_last_options[0]["spice_level"])
@@ -2204,6 +2405,11 @@ def build_genie_graph(
                 args["exclude_allergens"] = sorted(set(existing_all) | set(session_allergens))
             if tc.name == "search_restaurants":
                 args["limit"] = min(int(args.get("limit") or 3), 3)
+                if state.get("required_allergens"):
+                    args["include_allergens"] = list(state["required_allergens"])
+                    args["include_allergens_mode"] = str(
+                        state.get("required_allergens_mode") or "all"
+                    )
                 if state.get("min_price") is not None:
                     args["min_price"] = state["min_price"]
                 if budget_cap is not None:
@@ -2354,50 +2560,23 @@ def build_genie_graph(
                         extracted = extract_options_from_tool_result(
                             tc.name, payload, max_options=5
                         )
-                        # Always enforce active session filters on emitted cards so cards
-                        # never contradict the active price range, ETA, or spice constraints.
-                        s_min_p = state.get("min_price")
-                        s_max_p = state.get("budget_cap")
-                        s_eta = state.get("max_eta_min")
-                        s_min_sp = state.get("min_spice")
-                        s_max_sp = state.get("max_spice")
-                        excl_t = [t.lower() for t in (state.get("excluded_terms") or [])]
-                        filtered_opts = [
-                            o
-                            for o in extracted
-                            if (s_min_p is None or int(o.get("price") or 0) >= int(s_min_p))
-                            and (s_max_p is None or int(o.get("price") or 0) <= int(s_max_p))
-                            and (
-                                s_eta is None
-                                or o.get("eta_minutes") is None
-                                or int(o.get("eta_minutes") or 0) <= int(s_eta)
-                            )
-                            and (
-                                s_min_sp is None
-                                or o.get("spice_level") is None
-                                or int(o.get("spice_level") or 0) >= int(s_min_sp)
-                            )
-                            and (
-                                s_max_sp is None
-                                or o.get("spice_level") is None
-                                or int(o.get("spice_level") or 0) <= int(s_max_sp)
-                            )
-                            and not any(ex in str(o.get("name") or "").lower() for ex in excl_t)
-                        ]
-                        if filtered_opts:
-                            new_ref = (
-                                int(filtered_opts[0]["spice_level"])
-                                if filtered_opts[0].get("spice_level") is not None
-                                else state.get("ref_spice")
-                            )
-                            state = {
-                                **state,
-                                "last_options": filtered_opts,
-                                "candidate_options": filtered_opts,
-                                "turn_options_emitted": True,
-                                "ref_spice": new_ref,
-                            }
-                            await _emit("options", {"options": filtered_opts})
+                        # Route ALL filtering and catalog enrichment through emit_options.
+                        emitted_opts = await emit_options(
+                            _make_options_ctx(state, _emit, candidate_pool=extracted),
+                            extracted,
+                        )
+                        new_ref = (
+                            int(emitted_opts[0]["spice_level"])
+                            if emitted_opts and emitted_opts[0].get("spice_level") is not None
+                            else state.get("ref_spice")
+                        )
+                        state = {
+                            **state,
+                            "last_options": emitted_opts,
+                            "candidate_options": emitted_opts,
+                            "turn_options_emitted": True,
+                            "ref_spice": new_ref,
+                        }
                 elif tc.name == "get_menu":
                     extracted = extract_options_from_tool_result(tc.name, payload, max_options=50)
                     if extracted:
@@ -2538,8 +2717,11 @@ def build_genie_graph(
                         "search_restaurants", a_payload, max_options=5
                     )
                     if alt_opts:
+                        alt_opts = await emit_options(
+                            _make_options_ctx(state, _emit, candidate_pool=alt_opts),
+                            alt_opts,
+                        )
                         state = {**state, "last_options": alt_opts, "candidate_options": alt_opts}
-                        await _emit("options", {"options": alt_opts})
 
                 active_allergens = sorted(
                     set(state.get("profile_allergens") or []) | set(session_allergens)

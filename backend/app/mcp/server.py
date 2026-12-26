@@ -117,6 +117,8 @@ def tool_search_restaurants(
     max_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     exclude_sweets: bool = False,
     exclude_allergens: list[Allergen] | None = None,
+    include_allergens: list[Allergen] | None = None,
+    include_allergens_mode: Literal["all", "any"] = "all",
     limit: Annotated[int, Field(ge=1, le=25)] = 10,
 ) -> SearchRestaurantsOutput:
     uid = _require_user_id()
@@ -137,6 +139,8 @@ def tool_search_restaurants(
                 max_spice=max_spice,
                 exclude_sweets=exclude_sweets,
                 exclude_allergens=_allergen_strings(exclude_allergens),
+                include_allergens=_allergen_strings(include_allergens),
+                include_allergens_mode=include_allergens_mode,
                 limit=limit,
             )
             return SearchRestaurantsOutput.model_validate(

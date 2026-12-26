@@ -345,6 +345,15 @@ def validate_reply_grounding(
                 elif is_med and not (2 <= sl <= 3):
                     violations.append(f"ungrounded_spice:{dname}:medium:actual_{sl}")
 
+    # 7. Exact spice reporting: forbid vague ranges like "spice 4 or 5" / "4-5/5" / "4 to 5".
+    _spice_range_re = re.compile(
+        r"\bspice(?:\s+level)?\s+(?:of\s+)?([0-5])\s*(?:or|to|[-–])\s*([0-5])\b"
+        r"|\b([0-5])\s*(?:or|to|[-–])\s*([0-5])\s*/\s*5\b",
+        re.IGNORECASE,
+    )
+    for m_rng in _spice_range_re.finditer(reply):
+        violations.append(f"ungrounded_spice_range:{m_rng.group(0).strip()}")
+
     return GroundingResult(ok=len(violations) == 0, violations=violations)
 
 

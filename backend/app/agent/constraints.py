@@ -2,7 +2,40 @@
 
 import json
 import re
-from typing import Any
+from typing import Any, Literal
+
+from app.agent.options_gate import normalize_dish_name
+from app.agent.spice import (
+    SPICE_MAX_BOUND,
+    SPICE_MAX_MILD,
+    SPICE_MEDIUM_RANGE,
+    SPICE_MIN_BOUND,
+    SPICE_MIN_SPICY,
+    SPICE_MIN_VERY_SPICY,
+    clamp_spice,
+    extract_relative_spice,
+    extract_spice_constraints,
+    format_spice_label,
+    is_spiciest_request,
+    is_sweet_request,
+)
+
+__all__ = [
+    "SPICE_MAX_BOUND",
+    "SPICE_MAX_MILD",
+    "SPICE_MEDIUM_RANGE",
+    "SPICE_MIN_BOUND",
+    "SPICE_MIN_SPICY",
+    "SPICE_MIN_VERY_SPICY",
+    "clamp_spice",
+    "extract_included_allergens",
+    "extract_relative_spice",
+    "extract_spice_constraints",
+    "format_spice_label",
+    "is_spiciest_request",
+    "is_sweet_request",
+    "normalize_dish_name",
+]
 
 # Strict bare affirmatives allowed to trigger place_order when a preview is pending.
 # Anything extra (e.g. "yes but make it two") MUST return False and void the preview.
@@ -120,6 +153,70 @@ def extract_session_constraints(text: str) -> tuple[list[str], int | None]:
                 budget_cap = min(budget_cap, val) if budget_cap is not None else val
 
     return sorted(allergens), budget_cap
+
+
+_ALLERGEN_CANON: tuple[tuple[str, str], ...] = (
+    (r"\btree\s*nuts?\b|\bnuts?\b", "tree_nut"),
+    (r"\bpeanuts?\b", "peanut"),
+    (r"\bdairy\b|\bmilk\b", "dairy"),
+    (r"\bgluten\b", "gluten"),
+    (r"\bsoy(?:a)?\b", "soy"),
+    (r"\beggs?\b", "egg"),
+    (r"\bshellfish\b", "shellfish"),
+)
+_ALLERGEN_TOKEN_GROUP = r"(?:tree\s*nuts?|peanuts?|dairy|milk|gluten|soy(?:a)?|eggs?|shellfish)"
+_INCLUDE_CLAUSE_RE = re.compile(
+    rf"\b(?:with|containing|contains|that\s+contain(?:s)?|has|have|jisme|isme|include(?:s|d)?)\s+"
+    rf"({_ALLERGEN_TOKEN_GROUP}(?:\s*(?:,|and|or)\s*{_ALLERGEN_TOKEN_GROUP})*)",
+    re.IGNORECASE,
+)
+_REMAINS_CLAUSE_RE = re.compile(
+    rf"\b(?:keep\s+)?({_ALLERGEN_TOKEN_GROUP})\s+(?:remains?|stays?|rahe|chahiye)\b",
+    re.IGNORECASE,
+)
+
+
+def _canon_allergens_in_span(span: str) -> list[str]:
+    found: list[str] = []
+    for pat, canon in _ALLERGEN_CANON:
+        if re.search(pat, span, re.IGNORECASE) and canon not in found:
+            found.append(canon)
+    return found
+
+
+def extract_included_allergens(text: str) -> tuple[list[str], Literal["all", "any"]]:
+    """Parse 'must contain' allergens ('with / containing / that contain / has / jisme').
+
+    Returns (sorted_allergens, mode) where mode is 'any' if joined by 'or', else 'all'.
+    Never treats negated clauses ('no soy', 'without dairy', 'soy-free') as inclusion.
+    """
+    lower = (text or "").lower()
+    if not lower:
+        return [], "all"
+
+    # Strip explicit exclusion phrases first so e.g. "without soy" never triggers "with soy".
+    scrubbed = lower
+    for pat, _ in _ALLERGEN_PATTERNS:
+        scrubbed = re.sub(pat, " ", scrubbed)
+
+    found: list[str] = []
+    mode: Literal["all", "any"] = "all"
+    for m in _INCLUDE_CLAUSE_RE.finditer(scrubbed):
+        span = m.group(1)
+        if re.search(r"\bor\b", span, re.IGNORECASE) and not re.search(
+            r"\band\b", span, re.IGNORECASE
+        ):
+            mode = "any"
+        for alg in _canon_allergens_in_span(span):
+            if alg not in found:
+                found.append(alg)
+
+    for m in _REMAINS_CLAUSE_RE.finditer(scrubbed):
+        for alg in _canon_allergens_in_span(m.group(1)):
+            if alg not in found:
+                found.append(alg)
+
+    return sorted(found), mode
 
 
 _BUDGET_CLEAR_RE = re.compile(
@@ -314,91 +411,8 @@ def merge_eta_caps(existing: int | None, new_cap: int | None) -> int | None:
     return merge_budget_caps(existing, new_cap)
 
 
-_MILD_RE = re.compile(
-    r"\b(?:mild|not\s+spicy|less\s+spicy|no\s+spice|low\s+spice|kam\s+tikha|kam\s+teekha)\b",
-    re.IGNORECASE,
-)
-_SPICIEST_RE = re.compile(
-    r"\b(?:spiciest|hottest|most\s+spicy|sabse\s+teekha|sabse\s+tikha|max(?:imum)?\s+spice)\b",
-    re.IGNORECASE,
-)
-_VERY_SPICY_RE = re.compile(
-    r"\b(?:very\s+spicy|extra\s+spicy|bahut\s+teekha|bahut\s+tikha|super\s+spicy)\b",
-    re.IGNORECASE,
-)
-_SPICY_RE = re.compile(
-    r"\b(?:spicy|hot|fiery|tikha|teekha|mirchi|chatpata)\b",
-    re.IGNORECASE,
-)
-_SWEET_REQ_RE = re.compile(
-    r"\b(?:something\s+sweet|sweets?|desserts?|mithai|meetha|metha)\b",
-    re.IGNORECASE,
-)
+# Spice vocabulary and parsing live in app.agent.spice (single source of truth).
 
-
-def is_spiciest_request(text: str) -> bool:
-    """Return True for superlative spice requests ('spiciest', 'hottest', 'sabse teekha')."""
-    return bool(_SPICIEST_RE.search(text or ""))
-
-
-def is_sweet_request(text: str) -> bool:
-    """Return True when the user explicitly asks for sweets/desserts."""
-    return bool(_SWEET_REQ_RE.search(text or ""))
-
-
-_MILDLY_SPICY_RE = re.compile(
-    r"\b(?:mildly\s+spicy|slightly\s+spicy|medium\s+spicy|moderately\s+spicy|"
-    r"medium\s+spice|thoda\s+teekha|thoda\s+tikha)\b",
-    re.IGNORECASE,
-)
-_REL_SAME_SPICE_RE = re.compile(
-    r"\b(?:same\s+spice(?:\s+level)?|same\s+level(?:\s+(?:pe|pay))?|isi\s+level(?:\s+(?:pe|pay))?|"
-    r"as\s+spicy|utna\s+hi\s+teekha|utna\s+hi\s+tikha)\b",
-    re.IGNORECASE,
-)
-
-
-def clamp_spice(val: int) -> int:
-    """Clamp spice level strictly to the catalog range 0..5."""
-    return max(0, min(5, int(val)))
-_REL_MORE_SPICE_RE = re.compile(
-    r"\b(?:more\s+spicy|spicier|hotter|thoda\s+aur\s+teekha|aur\s+teekha|aur\s+tikha|"
-    r"thoda\s+aur\s+tikha)\b",
-    re.IGNORECASE,
-)
-_REL_LESS_SPICE_RE = re.compile(
-    r"\b(?:less\s+spicy|milder|kam\s+teekha|kam\s+tikha)\b",
-    re.IGNORECASE,
-)
-
-
-def extract_relative_spice(text: str) -> str | None:
-    """Return 'same', 'more', 'less', or None for relative spice phrases."""
-    s = (text or "").strip()
-    if not s or is_sweet_request(s):
-        return None
-    if _REL_SAME_SPICE_RE.search(s):
-        return "same"
-    if _REL_MORE_SPICE_RE.search(s):
-        return "more"
-    if _REL_LESS_SPICE_RE.search(s):
-        return "less"
-    return None
-
-
-def extract_spice_constraints(text: str) -> tuple[int | None, int | None]:
-    """Map spice words deterministically (ignoring spice filters on sweet requests)."""
-    if is_sweet_request(text):
-        return None, None
-    if _MILDLY_SPICY_RE.search(text):
-        return 2, 3
-    if _MILD_RE.search(text):
-        return None, 1
-    if _VERY_SPICY_RE.search(text):
-        return 4, None
-    if _SPICY_RE.search(text):
-        return 3, None
-    return None, None
 
 
 def needs_clarification(text: str, *, cart_is_empty: bool) -> str | None:

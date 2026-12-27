@@ -175,8 +175,8 @@ def get_chat_history(
         _,
         persisted_min_price,
         _,
-        _,
-        _,
+        persisted_locked_allergens,
+        persisted_soft_allergens,
         _,
     ) = _load_session_context(db, sess.id)
     cart_snapshot = cart_service.build_cart_response(
@@ -197,6 +197,8 @@ def get_chat_history(
     return {
         "session_id": sess.id,
         "session_allergens": eff_allergens,
+        "locked_session_allergens": list(persisted_locked_allergens or []),
+        "soft_session_allergens": list(persisted_soft_allergens or []),
         "min_price": persisted_min_price,
         "budget_cap": eff_budget,
         "max_eta_min": persisted_max_eta,
@@ -266,6 +268,8 @@ def reset_chat_session(
     return {
         "session_id": new_sess.id,
         "session_allergens": [],
+        "locked_session_allergens": [],
+        "soft_session_allergens": [],
         "min_price": None,
         "budget_cap": None,
         "max_eta_min": None,
@@ -374,6 +378,8 @@ async def chat_stream(
         models_used: list[str] = []
         no_llm_mode = False
         out_session_allergens = list(effective_allergens)
+        out_locked_allergens = list(persisted_locked_allergens or [])
+        out_soft_allergens = list(persisted_soft_allergens or [])
         out_min_price = persisted_min_price
         out_budget_cap = effective_budget_cap
         out_max_eta = persisted_max_eta
@@ -387,6 +393,8 @@ async def chat_stream(
             models_used = list(final_state.get("models_used") or [])
             no_llm_mode = bool(final_state.get("no_llm_mode", False))
             out_session_allergens = list(final_state.get("session_allergens") or [])
+            out_locked_allergens = list(final_state.get("locked_session_allergens") or [])
+            out_soft_allergens = list(final_state.get("soft_session_allergens") or [])
             out_min_price = final_state.get("min_price")
             out_budget_cap = final_state.get("budget_cap")
             out_max_eta = final_state.get("max_eta_min")
@@ -458,6 +466,8 @@ async def chat_stream(
                         "models_used": models_used,
                         "no_llm_mode": no_llm_mode,
                         "session_allergens": out_session_allergens,
+                        "locked_session_allergens": out_locked_allergens,
+                        "soft_session_allergens": out_soft_allergens,
                         "min_price": out_min_price,
                         "budget_cap": out_budget_cap,
                         "max_eta_min": out_max_eta,

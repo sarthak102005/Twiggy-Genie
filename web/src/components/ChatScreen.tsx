@@ -158,6 +158,10 @@ export function ChatScreen({
   const [chatError, setChatError] = useState<string | null>(null);
   const [pendingSwitchLabel, setPendingSwitchLabel] = useState<string | null>(null);
   const [sessionAllergens, setSessionAllergens] = useState<string[]>([]);
+  const [lockedSessionAllergens, setLockedSessionAllergens] = useState<string[] | undefined>(
+    undefined,
+  );
+  const [softSessionAllergens, setSoftSessionAllergens] = useState<string[] | undefined>(undefined);
   const [sessionMinPrice, setSessionMinPrice] = useState<number | null>(null);
   const [sessionBudgetCap, setSessionBudgetCap] = useState<number | null>(null);
   const [sessionMaxEta, setSessionMaxEta] = useState<number | null>(null);
@@ -232,6 +236,12 @@ export function ChatScreen({
       .then((h) => {
         const hist = h as unknown as Record<string, unknown>;
         setSessionAllergens(Array.isArray(h.session_allergens) ? h.session_allergens : []);
+        setLockedSessionAllergens(
+          Array.isArray(h.locked_session_allergens) ? h.locked_session_allergens : undefined,
+        );
+        setSoftSessionAllergens(
+          Array.isArray(h.soft_session_allergens) ? h.soft_session_allergens : undefined,
+        );
         setSessionBudgetCap(typeof h.budget_cap === "number" ? h.budget_cap : null);
         setSessionMinPrice(typeof hist.min_price === "number" ? hist.min_price : null);
         setSessionMaxEta(typeof hist.max_eta_min === "number" ? hist.max_eta_min : null);
@@ -355,6 +365,8 @@ export function ChatScreen({
       setPreview(null);
       setHighValueTotal(null);
       setSessionAllergens([]);
+      setLockedSessionAllergens([]);
+      setSoftSessionAllergens([]);
       setSessionMinPrice(null);
       setSessionBudgetCap(null);
       setSessionMaxEta(null);
@@ -540,6 +552,12 @@ export function ChatScreen({
           } else if (event === "done") {
             if (Array.isArray(data.session_allergens)) {
               setSessionAllergens(data.session_allergens.map(String));
+            }
+            if (Array.isArray(data.locked_session_allergens)) {
+              setLockedSessionAllergens(data.locked_session_allergens.map(String));
+            }
+            if (Array.isArray(data.soft_session_allergens)) {
+              setSoftSessionAllergens(data.soft_session_allergens.map(String));
             }
             if ("budget_cap" in data) {
               setSessionBudgetCap(typeof data.budget_cap === "number" ? data.budget_cap : null);
@@ -1204,6 +1222,8 @@ export function ChatScreen({
           const classified = classifySessionAllergens({
             profileAllergens: profile.allergens,
             sessionAllergens,
+            lockedAllergens: lockedSessionAllergens,
+            softAllergens: softSessionAllergens,
           });
           const hasAnyChip =
             classified.profilePassive.length > 0 ||

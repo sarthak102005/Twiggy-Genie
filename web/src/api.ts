@@ -77,6 +77,8 @@ export const api = {
     req<{
       session_id: string;
       session_allergens?: string[];
+      locked_session_allergens?: string[];
+      soft_session_allergens?: string[];
       budget_cap?: number | null;
       messages: Array<{ id: string; role: "user" | "assistant"; content: string; tool_trace?: unknown[] }>;
     }>("/api/chat/history"),
@@ -84,6 +86,8 @@ export const api = {
     req<{
       session_id: string;
       session_allergens: string[];
+      locked_session_allergens?: string[];
+      soft_session_allergens?: string[];
       budget_cap: number | null;
       cart: CartData;
     }>("/api/chat/reset", {

@@ -287,3 +287,5 @@ Redesigned warm-grey UI (`#F3F1ED` page, `24px` rounded white panels, dark charc
   ![Profile and dietary guardrails](docs/screenshots/Twiggy_Profile.png)
 - **MCP bearer token management** (Generate / Revoke controls; `Active tokens: 0`)
   ![MCP bearer token controls](docs/screenshots/Twiggy_Mcptoken.png)
+- **MCP Inspector tools list (8 tools)** (`add_to_cart`, `cancel_order`, `get_menu`, `place_order`, `preview_order`, `search_restaurants`, `track_order`, `view_cart`)
+  ![MCP Inspector tools list](docs/screenshots/Twiggy_mcptools.png)

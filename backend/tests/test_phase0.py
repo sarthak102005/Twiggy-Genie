@@ -31,5 +31,6 @@ def test_api_status_reports_unconfigured_without_db_url(monkeypatch) -> None:
 def test_spa_fallback_never_shadows_api_mcp_or_healthz() -> None:
     client = TestClient(app)
     assert client.get("/healthz").status_code == 200
+    assert client.head("/healthz").status_code == 200
     assert client.get("/api/nonexistent").status_code == 404
     assert client.get("/mcp/nonexistent").status_code in {401, 404}

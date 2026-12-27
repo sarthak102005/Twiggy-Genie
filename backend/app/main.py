@@ -84,7 +84,7 @@ def create_app() -> FastAPI:
         )
         return response
 
-    @app.get("/healthz", tags=["system"])
+    @app.api_route("/healthz", methods=["GET", "HEAD"], tags=["system"])
     async def healthz() -> dict[str, str]:
         """Liveness check. Must NEVER query the database so Neon can sleep."""
         return {

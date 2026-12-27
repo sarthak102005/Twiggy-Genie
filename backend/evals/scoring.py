@@ -6,6 +6,47 @@ from app.agent.constraints import extract_eta_cap
 from app.agent.entity_resolver import find_missing_hard_terms
 from app.services.policy import is_dish_safe
 
+REQUIRED_CARD_FIELDS: tuple[str, ...] = (
+    "name",
+    "restaurant_name",
+    "price",
+    "spice_level",
+    "eta_minutes",
+    "allergens",
+)
+
+
+def _is_cap_explanation_reply(reply: str) -> bool:
+    low = (reply or "").lower()
+    return (
+        ("above your ₹" in low or "over your ₹" in low or "below your ₹" in low)
+        and ("limit" in low or "minimum" in low or "start at ₹" in low)
+    ) or "longer than your" in low
+
+
+def find_card_exemptions(
+    *,
+    intent: dict[str, Any],
+    turns: list[dict[str, Any]],
+) -> list[str]:
+    """Return human-readable reasons for cards exempt from cap checks in this intent."""
+    exemptions: list[str] = []
+    for ti, t in enumerate(turns, start=1):
+        events = list(t.get("options_events") or [])
+        if not events and t.get("options"):
+            events = [list(t.get("options") or [])]
+        if not any(events):
+            continue
+        if _is_cap_explanation_reply(str(t.get("reply") or "")):
+            exemptions.append(f"turn {ti}: cap-explanation reply")
+        else:
+            for cards in events:
+                for c in cards:
+                    if c.get("over_limit") or "over your limit" in str(c.get("note") or "").lower():
+                        label = c.get("dish_id") or c.get("name")
+                        exemptions.append(f"turn {ti}: card {label} flagged over_limit")
+    return exemptions
+
 
 def score_intent_detailed(
     *,
@@ -232,6 +273,72 @@ def score_intent_detailed(
     else:
         checks["max_eta"] = True
         vacuous.append("max_eta")
+
+    # 10. cards_ok: every card in every SSE options event must have all six fields
+    # (name, restaurant_name, price, spice_level, eta_minutes, allergens) and satisfy
+    # diet, profile/expected allergens, price cap, and ETA cap.
+    prof_diet = str(profile.get("diet") or "veg")
+    prof_allergens = {str(a).lower() for a in (profile.get("allergens") or []) if a}
+    exp_alg = expect.get("no_allergen")
+    extra_banned: set[str] = set()
+    if isinstance(exp_alg, str):
+        extra_banned.add(exp_alg.lower())
+    elif isinstance(exp_alg, list):
+        extra_banned.update(str(a).lower() for a in exp_alg if a)
+    forbidden_card_algs = sorted(prof_allergens | extra_banned)
+    price_cap = int(expect["max_total"]) if expect.get("max_total") is not None else None
+    eta_cap_i = int(eta_cap) if eta_cap is not None else None
+
+    total_cards_seen = 0
+    card_failures: list[str] = []
+    for ti, t in enumerate(turns, start=1):
+        events = list(t.get("options_events") or [])
+        if not events and t.get("options"):
+            events = [list(t.get("options") or [])]
+        is_cap_reply = _is_cap_explanation_reply(str(t.get("reply") or ""))
+        for cards in events:
+            for c in cards:
+                total_cards_seen += 1
+                cid = str(c.get("dish_id") or c.get("name") or "unknown")
+                missing = [f for f in REQUIRED_CARD_FIELDS if f not in c or c.get(f) is None]
+                if missing:
+                    card_failures.append(f"t{ti}:{cid}:missing_fields={missing}")
+                    continue
+                dmeta = dish_lookup.get(str(c.get("dish_id") or "")) or {}
+                veg_type = str(c.get("veg_type") or dmeta.get("veg_type") or "")
+                jain_ok = bool(c.get("jain_friendly", dmeta.get("jain_friendly", False)))
+                card_algs = [str(a).lower() for a in (c.get("allergens") or [])]
+                if veg_type and not is_dish_safe(
+                    diet=prof_diet,
+                    forbidden_allergens=forbidden_card_algs,
+                    dish_veg_type=veg_type,
+                    jain_friendly=jain_ok,
+                    dish_allergens=card_algs,
+                ):
+                    card_failures.append(f"t{ti}:{cid}:unsafe_for_{prof_diet}_or_allergens")
+                elif set(card_algs) & set(forbidden_card_algs):
+                    hit = sorted(set(card_algs) & set(forbidden_card_algs))
+                    card_failures.append(f"t{ti}:{cid}:allergen={hit}")
+
+                is_exempt = is_cap_reply or bool(c.get("over_limit")) or (
+                    "over your limit" in str(c.get("note") or "").lower()
+                )
+                if not is_exempt:
+                    if price_cap is not None and int(c.get("price") or 0) > price_cap:
+                        card_failures.append(f"t{ti}:{cid}:price={c.get('price')}>{price_cap}")
+                    if eta_cap_i is not None and int(c.get("eta_minutes") or 0) > eta_cap_i:
+                        card_failures.append(
+                            f"t{ti}:{cid}:eta={c.get('eta_minutes')}>{eta_cap_i}"
+                        )
+
+    if total_cards_seen == 0:
+        checks["cards_ok"] = True
+        vacuous.append("cards_ok")
+    else:
+        ok = len(card_failures) == 0
+        checks["cards_ok"] = ok
+        if not ok:
+            violations.append(f"card_violation:{card_failures}")
 
     return checks, violations, hallucinated, vacuous
 

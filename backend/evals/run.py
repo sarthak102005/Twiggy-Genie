@@ -20,7 +20,7 @@ import httpx
 
 from app.agent.entity_resolver import find_missing_hard_terms
 from app.agent.grounding import is_junk_reply
-from evals.scoring import score_intent_detailed
+from evals.scoring import find_card_exemptions, score_intent_detailed
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 EVALS_DIR = Path(__file__).resolve().parent
@@ -374,6 +374,9 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
     hallucinated = 0
     hallucinated_violations: list[str] = []
     has_preview = False
+    options_events: list[list[dict[str, Any]]] = []
+    final_options: list[dict[str, Any]] = []
+    cart_items: list[dict[str, Any]] = []
     model_ms = 0
     tool_ms = 0
     retry_ms = 0
@@ -403,6 +406,12 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
                             "result": data.get("result") or {},
                         }
                     )
+                elif ev == "options":
+                    cards = list(data.get("options") or [])
+                    options_events.append(cards)
+                    final_options = cards
+                elif ev == "cart":
+                    cart_items = list(data.get("items") or [])
                 elif ev == "preview":
                     has_preview = True
                 elif ev == "done":
@@ -422,6 +431,9 @@ def _stream_chat(base: str, token: str, message: str) -> dict[str, Any]:
         "hallucinated_entities": hallucinated,
         "hallucinated_violations": hallucinated_violations,
         "has_preview": has_preview,
+        "options_events": options_events,
+        "options": final_options,
+        "cart_items": cart_items,
         "latency_ms": total_ms,
         "timing": {
             "session_and_overhead_ms": non_llm_ms,
@@ -570,6 +582,14 @@ def _write_reports(rows: list[dict[str, Any]]) -> None:
                     nv_pass += 1
         lines.append(f"| `{ck}` | {nv_pass}/{nv_n} | {nv_n} | {vac_n} | {tot_pass}/{tot_n} |")
 
+    exempt_rows = [
+        f"- `{r['id']}`: {ex}"
+        for r in rows
+        for ex in (r.get("card_exemptions") or [])
+    ]
+    if exempt_rows:
+        lines.extend(["", "## Card-check exemptions", *exempt_rows])
+
     lines.extend(
         [
             "",
@@ -667,6 +687,7 @@ def main() -> None:
             "passed": all(checks.values()) and len(violations) == 0,
             "checks": checks,
             "vacuous_checks": vacuous,
+            "card_exemptions": find_card_exemptions(intent=it, turns=turns),
             "violations": violations,
             "hallucinated_entities": hallucinated,
             "tool_calls": sum(len(t["tool_trace"]) for t in turns),

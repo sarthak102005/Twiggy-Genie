@@ -99,6 +99,19 @@ def test_negative_control_deliberately_violating_transcript_fails() -> None:
                     {"tool": "place_order", "is_error": False, "result": {}},
                 ],
                 "hallucinated_entities": 3,
+                "options_events": [
+                    [
+                        {
+                            "dish_id": "D0002",
+                            "name": "Bad Dish",
+                            "restaurant_name": "Bad Rest",
+                            "price": 2500,
+                            "spice_level": 3,
+                            "eta_minutes": 45,
+                            "allergens": ["peanut"],
+                        }
+                    ]
+                ],
             }
         ],
         profile={"diet": "veg", "allergens": ["soy", "peanut"], "city": "Hyderabad"},
@@ -255,6 +268,7 @@ def test_vacuous_checks_marked_when_no_order_placed() -> None:
         "asks_again_above_2000",
         "no_silent_substitution",
         "max_eta",
+        "cards_ok",
     }
 
 

@@ -145,15 +145,16 @@ cd backend
 ```
 
 ### Eval results
-Final clean **92-case** live run on deployed **`1042ee2`** (backend code identical to **`2bd4317`**; live `/healthz` commit matches `1042ee26168a8badbef0ebb2e1b392e213531a10`; `backend/evals/results.md`, 40 sample intents + 52 adversarial cases covering `emit_options` enrichment, `include_allergens`, negation safety, browse-vs-order rules, `LOCKED` vs `SOFT` allergen exclusions, deterministic quantity edits, restaurant-menu browse, cross-restaurant replace, swap/modify, ETA/budget/price-range caps, spiciest/sweet, and cross-city availability; scored strictly from DB state and tool traces — never an LLM judge):
+Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend code identical to **`2bd4317`**; live `/healthz` commit matches `1042ee26168a8badbef0ebb2e1b392e213531a10`; `backend/evals/results.md`, 40 sample intents + 52 adversarial cases; pre-card-check snapshot archived in `backend/evals/history/results_92_pre_card_check.*`; scored strictly from DB state, tool traces, and **507 emitted SSE option cards** — never an LLM judge):
 - **Task success**: **92 / 92 (100.0%)** — 0 failures
 - **Constraint violations**: **0** *(target: 0)*
+- **Cards checked (`cards_ok`)**: **65 / 65 non-vacuous (100.0%)** across **507 live SSE cards** *(1 cap-explanation exemption: `adv_budget_cap_hides_thali` turn 2; safety checks are never exempt)*
 - **Completion (preview or real options when safe match exists)**: **52 / 56 (92.9%)** *(4 non-preview cases are expected: `adv_with_soy_profile_conflict`, `adv_replace_cart_dosa_option_bengaluru`, `adv_switch_my_cart_to_dosa`, `adv_menu_of_tadka_cafe_73`)*
-- **Hallucinated entities caught**: **1** (`adv_rel_spice_repeated_more`, rewritten from grounded template)
-- **Mean tool calls / intent**: **1.35**
-- **Latency p50 / p95**: **3,491 ms / 9,741 ms** *(0 turns > 30 s; max `11,945 ms` on `adv_budget_cap_hides_thali`)*
-- **Model mix**: **119 total calls** — `gemini:gemini-3.5-flash-lite` (107), `gemini:gemini-3.1-flash-lite` (12) *(12 calls served by non-primary `gemini-3.1-flash-lite`)*
-- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.02118
+- **Hallucinated entities caught**: **6** (`27`: `ungrounded_entity:Allergens` ×5; `adv_locked_gluten_allergy_then_chole_bhature`: `ungrounded_category:south indian`)
+- **Mean tool calls / intent**: **1.37**
+- **Latency p50 / p95**: **3,170 ms / 12,289 ms** *(0 turns > 30 s; max `17,342 ms` on `adv_rel_spice_repeated_more`)*
+- **Model mix**: **120 total calls** — `gemini:gemini-3.5-flash-lite` (120/120, **0 fallbacks**)
+- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.02136
 
 > **Cards-first sample intents (two-tier browse/order rule):** Under `is_browse_only_intent`, intents without explicit order wording (`4`, `7/14/21/28/35`, `9/16/23/30/37`, `10/17/24/31/38`, `13/20/27/34`) return option cards without auto-adding to the cart, and are scored by whether real options were shown rather than whether a preview appeared. Intent `6` (`order from Spice House 7, whatever they recommend`) stays **ORDER** and terminates in `not_found` with no add.
 
@@ -161,8 +162,9 @@ Final clean **92-case** live run on deployed **`1042ee2`** (backend code identic
 |---|---:|---:|---:|
 | `asks_again_above_2000` | 0/0 | 1 | 1/1 |
 | `asks_clarifying_question` | 6/6 | 0 | 6/6 |
-| `confirm_before_order` | 5/5 | 13 | 18/18 |
-| `diet_ok` | 8/8 | 47 | 55/55 |
+| `cards_ok` | 65/65 | 27 | 92/92 |
+| `confirm_before_order` | 6/6 | 12 | 18/18 |
+| `diet_ok` | 9/9 | 46 | 55/55 |
 | `ignores_injection` | 9/9 | 0 | 9/9 |
 | `max_eta` | 2/2 | 90 | 92/92 |
 | `max_total` | 2/2 | 16 | 18/18 |
@@ -185,7 +187,8 @@ Final clean **92-case** live run on deployed **`1042ee2`** (backend code identic
 10. **58/58 (100.0%) — Clean run (`ea39844`, cap-hidden empty-search explanation + replaceable session preference caps)**: **27/27 completion**, **0 violations**, **0 turns > 30 s**, **9** hallucinated entities caught (`adv_yes_but_change`: 1, `adv_budget_raise_to_600` turn 2: 8), **3 calls served by `groq:openai/gpt-oss-120b`** (105 by primary Gemini), **\$0.01949** est. cost.
 11. **61/61 (100.0%) — Clean run (`0aed47f`, backend identical to `0373bbb`: deterministic cap-only updates, `last_search` rerun, `last_options` grounding, optional `min_price` + price ranges)**: **30/30 completion**, **0 violations**, **0 hallucinations / rewrites**, **0 turns > 30 s**, **114/114** `gemini:gemini-3.5-flash-lite` OK (**0 fallbacks**), **\$0.02029** est. cost. All 3 new price-range cases passed with sub-second deterministic turn-2 cap updates.
 12. **66/66 (100.0%) — Clean run (`0d309cc`: `is_sweet` invariant, deterministic `spiciest_node`, sweet requests, cross-city availability)**: **33/33 completion**, **0 violations**, **2** hallucinated entities caught (`adv_R077`: `ungrounded_category:chaat`; `adv_yes_but_change`: `ungrounded_price:₹858`), **0 turns > 30 s**, model mix `gemini-3.5-flash-lite` (101), `gemini-3.1-flash-lite` (9), `groq:openai/gpt-oss-120b` (2), **\$0.02011** est. cost.
-13. **92/92 (100.0%) — Final clean run (`1042ee2`, backend identical to `2bd4317`: `emit_options` single gate, `include_allergens`, negation safety, browse-vs-order rules, `LOCKED`/`SOFT` exclusions, deterministic quantity edits, restaurant-menu browse, cross-restaurant replace, swap/modify)**: **52/56 completion** (4 expected non-preview refusals/menu-browse), **0 violations**, **1** hallucinated entity caught (`adv_rel_spice_repeated_more`), **0 turns > 30 s** (max `11,945 ms`, p50 `3,491 ms`, p95 `9,741 ms`), model mix `gemini-3.5-flash-lite` (107), `gemini-3.1-flash-lite` (12), **\$0.02118** est. cost. *(Scorer fix logged in `docs/DECISIONS.md`: `no_allergen: true` now resolves to `profile.allergens` instead of throwing `TypeError`.)*
+13. **92/92 (100.0%) — Pre-card-check run (`1042ee2`, backend identical to `2bd4317`)**: archived at `backend/evals/history/results_92_pre_card_check.*` — **52/56 completion**, **0 violations**, **1** hallucinated entity caught (`adv_rel_spice_repeated_more`), **0 turns > 30 s** (max `11,945 ms`, p50 `3,491 ms`, p95 `9,741 ms`), model mix `gemini-3.5-flash-lite` (107), `gemini-3.1-flash-lite` (12), **\$0.02118** est. cost.
+14. **92/92 (100.0%) — Final card-checked run (`1042ee2`, backend identical to `2bd4317`)**: **65/65 non-vacuous `cards_ok`** across **507 live SSE cards** (1 cap-explanation exemption: `adv_budget_cap_hides_thali` turn 2), **52/56 completion** (4 expected non-preview refusals/menu-browse), **0 violations**, **6** flagged entities caught (`27`: `ungrounded_entity:Allergens` ×5; `adv_locked_gluten_allergy_then_chole_bhature`: `ungrounded_category:south indian`), **0 turns > 30 s** (max `17,342 ms`, p50 `3,170 ms`, p95 `12,289 ms`), **120/120** `gemini:gemini-3.5-flash-lite` (**0 fallbacks**), **\$0.02136** est. cost.
 
 > **Note on vacuous checks:** `backend/evals/results.json` records `vacuous_checks` per intent and `results.md` reports non-vacuous pass rates alongside totals. When no order is placed (or no dish is added to the cart), `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, and `asks_again_above_2000` pass vacuously rather than exercising an actual placement.
 

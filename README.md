@@ -244,13 +244,27 @@ cd backend
 
 ---
 
-## 7. Screenshots *(fixture / local data — not live production screenshots)*
+## 7. Screenshots *(live production app)*
 
 Redesigned warm-grey UI (`#F3F1ED` page, `24px` rounded white panels, dark charcoal preview card with orange actions, WCAG AA contrast checked). Visual style inspired by Nixtio's Food Scanner concept on Dribbble.
 
-> **Note:** The screenshots below were captured against **fixture / local data**, not the live Render deployment.
-
-![Desktop chat, orders sidebar, and live cart (fixture/local data)](docs/screenshots/desktop-chat.png)
-![Phone chat with bottom bar and centre mic button (fixture/local data)](docs/screenshots/phone-chat.png)
-![Desktop sign-in / sign-up screen (fixture/local data)](docs/screenshots/desktop-auth.png)
-![Phone sign-in / sign-up screen (fixture/local data)](docs/screenshots/phone-auth.png)
+- **Empty state with suggestions** (`"Your usual"`, example prompts, and live `Asia/Kolkata` + Open-Meteo dinner chip)
+  ![Empty state with suggestions](docs/screenshots/Twiggy_NewOrder.png)
+- **Cards under a ₹500 budget cap** (price, spice, ETA, and active `No peanut` + `Under ₹500` chips)
+  ![Cards under budget cap](docs/screenshots/Twiggy_Budget.png)
+- **Browse-only dish cards with allergen notes** (`Contains dairy`, `Contains dairy, soy`)
+  ![Cards with allergen notes](docs/screenshots/Twiggy_preference.png)
+- **High-spice filtering** (`"more spicy options with paneer"` returning `5/5` spice card)
+  ![High-spice filtering](docs/screenshots/Twiggy_spice.png)
+- **Soft-filter alert strip** (`"gluten free options"` with one-click `Remove filter`)
+  ![Soft-filter alert strip](docs/screenshots/Twiggy_allergen.png)
+- **Voice ordering — listening state** (`en-IN` Web Speech API, browser-only)
+  ![Voice ordering listening state](docs/screenshots/Twiggy_mic.png)
+- **Voice ordering — 1.5 s cancellable countdown** before auto-send
+  ![Voice ordering countdown](docs/screenshots/Twiggy_voice.png)
+- **Orders history** (`DELIVERED` / `CANCELLED` with shortened order IDs)
+  ![Orders history](docs/screenshots/Twiggy_Orders.png)
+- **Profile & permanent safety rules** (city, diet, allergens, soft default budget warning)
+  ![Profile and dietary guardrails](docs/screenshots/Twiggy_Profile.png)
+- **MCP bearer token management** (Generate / Revoke controls; `Active tokens: 0`)
+  ![MCP bearer token controls](docs/screenshots/Twiggy_Mcptoken.png)

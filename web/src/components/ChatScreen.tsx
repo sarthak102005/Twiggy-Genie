@@ -29,6 +29,13 @@ import { NoLLMFilterPanel } from "./NoLLMFilterPanel";
 import { OrdersScreen } from "./OrdersScreen";
 import { OrderTrackingCard } from "./OrderTrackingCard";
 import {
+  buildSuggestions,
+  fetchWeatherForCity,
+  getIstHour,
+  getTimeBucket,
+  type WeatherResult,
+} from "../suggestions";
+import {
   getSpeechRecognitionCtor,
   isBareConfirmation,
   readVoiceReadAloudPref,
@@ -157,6 +164,7 @@ export function ChatScreen({
   const [showFilters, setShowFilters] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [pendingSwitchLabel, setPendingSwitchLabel] = useState<string | null>(null);
+  const [weather, setWeather] = useState<WeatherResult | null>(null);
   const [sessionAllergens, setSessionAllergens] = useState<string[]>([]);
   const [lockedSessionAllergens, setLockedSessionAllergens] = useState<string[] | undefined>(
     undefined,
@@ -228,6 +236,16 @@ export function ChatScreen({
       return next;
     });
   };
+
+  useEffect(() => {
+    let active = true;
+    void fetchWeatherForCity(profile.city).then((res) => {
+      if (active && res) setWeather(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [profile.city]);
 
   useEffect(() => {
     api.getCart().then(setCart).catch(() => undefined);
@@ -926,6 +944,35 @@ export function ChatScreen({
                   Say it: &apos;kuch spicy veg order karo&apos;
                 </button>
               </div>
+              {(() => {
+                const { contextLine, chips } = buildSuggestions(
+                  getTimeBucket(getIstHour()),
+                  weather,
+                  profile.city,
+                );
+                return (
+                  <div className="pt-2 space-y-2 max-w-lg mx-auto">
+                    <div className="space-y-0.5">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-muted">
+                        Suggested for now
+                      </p>
+                      <p className="text-xs text-muted">{contextLine}</p>
+                    </div>
+                    <div className="flex flex-wrap justify-center gap-2">
+                      {chips.map((chip) => (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={() => void send(chip.prompt)}
+                          className="inline-flex items-center rounded-full border border-line bg-surface px-3.5 py-2 text-xs font-medium text-ink hover:bg-surface-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-action transition"
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 

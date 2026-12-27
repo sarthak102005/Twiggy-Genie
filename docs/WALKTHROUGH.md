@@ -1,6 +1,6 @@
 # Twiggy Genie — Live Walkthrough Guide
 
-Every file path, function name, code line, line count, and eval number below is verified directly against this repository (`HEAD` backend identical to `2bd4317`, deployed eval commit `1042ee2`) and [`backend/evals/results.md`](../backend/evals/results.md).
+Every file path, function name, code line, line count, and eval number below is verified directly against this repository (`HEAD` backend identical to `2bd4317` except `/healthz` also answers `HEAD` requests for free uptime monitors (no agent, MCP, cart, policy or database code changed), deployed eval commit `1042ee2`) and [`backend/evals/results.md`](../backend/evals/results.md).
 
 ---
 

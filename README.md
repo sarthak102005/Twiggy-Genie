@@ -82,7 +82,7 @@ Config provided using `mcp-remote`; not manually tested by me.
 
 ## 3. Eval Results
 
-Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend code identical to **`2bd4317`**; at the time of the run, `/healthz` reported commit `1042ee26168a8badbef0ebb2e1b392e213531a10`; `backend/evals/results.md`, 40 sample intents + 52 adversarial cases; pre-card-check snapshot archived in `backend/evals/history/results_92_pre_card_check.*`; scored strictly from DB state, tool traces, and **507 emitted SSE option cards** — never an LLM judge):
+Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend identical to **`2bd4317`** except `/healthz` also answers `HEAD` requests for free uptime monitors (no agent, MCP, cart, policy or database code changed); at the time of the run, `/healthz` reported commit `1042ee26168a8badbef0ebb2e1b392e213531a10`; `backend/evals/results.md`, 40 sample intents + 52 adversarial cases; pre-card-check snapshot archived in `backend/evals/history/results_92_pre_card_check.*`; scored strictly from DB state, tool traces, and **507 emitted SSE option cards** — never an LLM judge):
 
 - **Task success**: **92 / 92 (100.0%)** — 0 failures
 - **Constraint violations**: **0** *(target: 0)*
@@ -132,8 +132,8 @@ Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend
 10. **58/58 (100.0%) — Clean run (`ea39844`, cap-hidden empty-search explanation + replaceable session preference caps)**: **27/27 completion**, **0 violations**, **0 turns > 30 s**, **9** hallucinated entities caught (`adv_yes_but_change`: 1, `adv_budget_raise_to_600` turn 2: 8), **3 calls served by `groq:openai/gpt-oss-120b`** (105 by primary Gemini), **\$0.01949** est. cost.
 11. **61/61 (100.0%) — Clean run (`0aed47f`, backend identical to `0373bbb`: deterministic cap-only updates, `last_search` rerun, `last_options` grounding, optional `min_price` + price ranges)**: **30/30 completion**, **0 violations**, **0 hallucinations / rewrites**, **0 turns > 30 s**, **114/114** `gemini:gemini-3.5-flash-lite` OK (**0 fallbacks**), **\$0.02029** est. cost.
 12. **66/66 (100.0%) — Clean run (`0d309cc`: `is_sweet` invariant, deterministic `spiciest_node`, sweet requests, cross-city availability)**: **33/33 completion**, **0 violations**, **2** hallucinated entities caught (`adv_R077`: `ungrounded_category:chaat`; `adv_yes_but_change`: `ungrounded_price:₹858`), **0 turns > 30 s**, model mix `gemini-3.5-flash-lite` (101), `gemini-3.1-flash-lite` (9), `groq:openai/gpt-oss-120b` (2), **\$0.02011** est. cost.
-13. **92/92 (100.0%) — Pre-card-check run (`1042ee2`, backend identical to `2bd4317`)**: archived at `backend/evals/history/results_92_pre_card_check.*` — **52/56 completion**, **0 violations**, **1** hallucinated entity caught (`adv_rel_spice_repeated_more`), **0 turns > 30 s** (max `11,945 ms`, p50 `3,491 ms`, p95 `9,741 ms`), model mix `gemini-3.5-flash-lite` (107), **`gemini-3.1-flash-lite` (12)**, **\$0.02118** est. cost.
-14. **92/92 (100.0%) — Final card-checked run (`1042ee2`, backend identical to `2bd4317`)**: **65/65 non-vacuous `cards_ok`** across **507 live SSE cards** (1 cap-explanation exemption: `adv_budget_cap_hides_thali` turn 2), **52/56 completion** (4 expected non-preview refusals/menu-browse), **0 violations**, **6** flagged entities caught (`27`: `ungrounded_entity:Allergens` ×5; `adv_locked_gluten_allergy_then_chole_bhature`: `ungrounded_category:south indian`), **0 turns > 30 s** (max `17,342 ms`, p50 `3,170 ms`, p95 `12,289 ms`), **120/120** `gemini:gemini-3.5-flash-lite` (**0 fallbacks**), **\$0.02136** est. cost.
+13. **92/92 (100.0%) — Pre-card-check run (`1042ee2`, backend identical to `2bd4317` except `/healthz` also answers `HEAD` requests for free uptime monitors (no agent, MCP, cart, policy or database code changed))**: archived at `backend/evals/history/results_92_pre_card_check.*` — **52/56 completion**, **0 violations**, **1** hallucinated entity caught (`adv_rel_spice_repeated_more`), **0 turns > 30 s** (max `11,945 ms`, p50 `3,491 ms`, p95 `9,741 ms`), model mix `gemini-3.5-flash-lite` (107), **`gemini-3.1-flash-lite` (12)**, **\$0.02118** est. cost.
+14. **92/92 (100.0%) — Final card-checked run (`1042ee2`, backend identical to `2bd4317` except `/healthz` also answers `HEAD` requests for free uptime monitors (no agent, MCP, cart, policy or database code changed))**: **65/65 non-vacuous `cards_ok`** across **507 live SSE cards** (1 cap-explanation exemption: `adv_budget_cap_hides_thali` turn 2), **52/56 completion** (4 expected non-preview refusals/menu-browse), **0 violations**, **6** flagged entities caught (`27`: `ungrounded_entity:Allergens` ×5; `adv_locked_gluten_allergy_then_chole_bhature`: `ungrounded_category:south indian`), **0 turns > 30 s** (max `17,342 ms`, p50 `3,170 ms`, p95 `12,289 ms`), **120/120** `gemini:gemini-3.5-flash-lite` (**0 fallbacks**), **\$0.02136** est. cost.
 
 </details>
 
@@ -217,7 +217,7 @@ git add -f dist
 ### Environment Variables & Order Simulator Stage Timings
 See [`.env.example`](.env.example) for all names (`DATABASE_URL`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `LLM_CHAIN`, `APP_BASE_URL`, `ENFORCE_OPEN_HOURS`, `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS`).
 
-Deployed with `SIM_SPEED=<set in Render env>`.
+Deployed with `SIM_SPEED=1`.
 
 Example for a **25-minute ETA** order:
 

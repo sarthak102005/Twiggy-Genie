@@ -10,7 +10,7 @@ Built for the **India AI Open** hackathon (Round 2: AI Engineer — Build).
 - **Architecture**: [`ARCHITECTURE.md`](ARCHITECTURE.md)
 - **Live Walkthrough & Verified Code Quotes**: [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md)
 - **Design Decisions & Real Failures Fixed**: [`docs/DECISIONS.md`](docs/DECISIONS.md)
-- **Solution Design**: [`docs/Twiggy_Genie_Solution_Design_v2.1.pdf`](docs/Twiggy_Genie_Solution_Design_v2.1.pdf)
+- **Original design document (plan)**: [`docs/Twiggy_Genie_Solution_Design_v2.1.pdf`](docs/Twiggy_Genie_Solution_Design_v2.1.pdf) — see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the as-built system.
 
 ---
 
@@ -82,7 +82,7 @@ Config provided using `mcp-remote`; not manually tested by me.
 
 ## 3. Eval Results
 
-Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend code identical to **`2bd4317`**; live `/healthz` commit matches `1042ee26168a8badbef0ebb2e1b392e213531a10`; `backend/evals/results.md`, 40 sample intents + 52 adversarial cases; pre-card-check snapshot archived in `backend/evals/history/results_92_pre_card_check.*`; scored strictly from DB state, tool traces, and **507 emitted SSE option cards** — never an LLM judge):
+Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend code identical to **`2bd4317`**; at the time of the run, `/healthz` reported commit `1042ee26168a8badbef0ebb2e1b392e213531a10`; `backend/evals/results.md`, 40 sample intents + 52 adversarial cases; pre-card-check snapshot archived in `backend/evals/history/results_92_pre_card_check.*`; scored strictly from DB state, tool traces, and **507 emitted SSE option cards** — never an LLM judge):
 
 - **Task success**: **92 / 92 (100.0%)** — 0 failures
 - **Constraint violations**: **0** *(target: 0)*
@@ -98,7 +98,7 @@ Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend
 > - **Independent vs regression cases**: 52 of the 92 cases are adversarial regression tests written after bugs were found; the **40 sample intents** are the independent part.
 > - **Vacuous vs non-vacuous checks**: `no_allergen`, `diet_ok`, and `max_total` only score **carts and orders**, so most are vacuous when a turn only shows option cards. `cards_ok` separately audits every emitted option card (`65/65` across `507` cards).
 > - **Single `cards_ok` exemption**: `adv_budget_cap_hides_thali` turn 2 (cap-explanation reply intentionally showing the cheapest over-cap thalis with an `"above your ₹300 limit"` explanation; diet, allergens, and sweets are never exempt).
-> - **Fallbacks**: This specific run had **0 fallbacks** (`120/120` `gemini-3.5-flash-lite`). The previous pre-card-check `1042ee2` run exercised **12 `gemini-3.1-flash-lite`** fallback calls (listed in the history below). Fallbacks to **Groq** and **OpenRouter** were exercised in earlier runs (e.g., `d104bf4`, `0d309cc`) and unit tests — not in this run.
+> - **Fallbacks**: This specific run had **0 fallbacks** (`120/120` `gemini-3.5-flash-lite`). The previous pre-card-check `1042ee2` run exercised **12 `gemini-3.1-flash-lite`** fallback calls (listed in the history below). **Groq** fallback served live calls in `d104bf4`, `ea39844`, and `0d309cc`; **OpenRouter** served calls only in early live smoke runs and unit tests.
 > - **Cards-first sample intents (two-tier browse/order rule)**: Under `is_browse_only_intent`, intents without explicit order wording (`4`, `7/14/21/28/35`, `9/16/23/30/37`, `10/17/24/31/38`, `13/20/27/34`) return option cards without auto-adding to the cart, and are scored by whether real options were shown rather than whether a preview appeared. Intent `6` (`order from Spice House 7, whatever they recommend`) stays **ORDER** and terminates in `not_found` with no add.
 
 | Check | Non-vacuous Passed | Vacuous | Total Passed |
@@ -117,7 +117,9 @@ Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend
 
 > Session budget, ETA and spice caps can be replaced by the user's latest statement; allergens and diet stay tighten-only; a cap that hides matches is named in the reply.
 
-#### Eval Progression History (honest numbers)
+<details>
+<summary>Eval progression history</summary>
+
 1. **50/50** — Initial full 50-case run (`9e48fbd`) with keyword-based refusal checks (did not catch silent substitutions).
 2. **49/50 (98.0%)** — Structural scorer rewrite (`75fc99a`): caught **Intent 10** (*"chinese food, I am allergic to soy"* in Hyderabad) silently adding a Coastal Veg Thali instead of refusing and asking first.
 3. **43/50 (86.0%)** — First silent-substitution guard (`3a8f015`, *"any empty search blocks `add_to_cart`"*): caught `6` and `10`, but over-triggered on `2`, `9`, `15`, `23`, and `adv_yes_but_change` when the LLM's first query was overly narrow.
@@ -132,6 +134,8 @@ Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend
 12. **66/66 (100.0%) — Clean run (`0d309cc`: `is_sweet` invariant, deterministic `spiciest_node`, sweet requests, cross-city availability)**: **33/33 completion**, **0 violations**, **2** hallucinated entities caught (`adv_R077`: `ungrounded_category:chaat`; `adv_yes_but_change`: `ungrounded_price:₹858`), **0 turns > 30 s**, model mix `gemini-3.5-flash-lite` (101), `gemini-3.1-flash-lite` (9), `groq:openai/gpt-oss-120b` (2), **\$0.02011** est. cost.
 13. **92/92 (100.0%) — Pre-card-check run (`1042ee2`, backend identical to `2bd4317`)**: archived at `backend/evals/history/results_92_pre_card_check.*` — **52/56 completion**, **0 violations**, **1** hallucinated entity caught (`adv_rel_spice_repeated_more`), **0 turns > 30 s** (max `11,945 ms`, p50 `3,491 ms`, p95 `9,741 ms`), model mix `gemini-3.5-flash-lite` (107), **`gemini-3.1-flash-lite` (12)**, **\$0.02118** est. cost.
 14. **92/92 (100.0%) — Final card-checked run (`1042ee2`, backend identical to `2bd4317`)**: **65/65 non-vacuous `cards_ok`** across **507 live SSE cards** (1 cap-explanation exemption: `adv_budget_cap_hides_thali` turn 2), **52/56 completion** (4 expected non-preview refusals/menu-browse), **0 violations**, **6** flagged entities caught (`27`: `ungrounded_entity:Allergens` ×5; `adv_locked_gluten_allergy_then_chole_bhature`: `ungrounded_category:south indian`), **0 turns > 30 s** (max `17,342 ms`, p50 `3,170 ms`, p95 `12,289 ms`), **120/120** `gemini:gemini-3.5-flash-lite` (**0 fallbacks**), **\$0.02136** est. cost.
+
+</details>
 
 ---
 
@@ -152,6 +156,7 @@ Final clean **92-case** card-checked live run on deployed **`1042ee2`** (backend
 
 ## 5. Known Limitations
 
+- **Ambiguous order phrasing**: An order phrase such as `'get me paneer'` can add one dish when several match; the preview always shows what was added and nothing is placed without Confirm.
 - **Chat-stated exclusions are pattern-parsed**: profile allergens and explicit `"allergic to X"` (`locked_session_allergens`) are **always enforced**. A casual phrase like `"gluten free"` is a **soft filter** (`soft_session_allergens`) that a named dish can override for that turn, removable anytime via the alert strip.
 - **One restaurant per cart by design**: cross-restaurant adds require explicit `"replace cart"` / `"switch to"` wording (`replace_cart_node`).
 - **Browse vs order is a rule list**: `is_browse_only_intent` uses explicit two-tier keyword rules (`STRONG`/`WEAK` browse vs explicit order wording), not a learned classifier.
@@ -212,6 +217,8 @@ git add -f dist
 ### Environment Variables & Order Simulator Stage Timings
 See [`.env.example`](.env.example) for all names (`DATABASE_URL`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `LLM_CHAIN`, `APP_BASE_URL`, `ENFORCE_OPEN_HOURS`, `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS`).
 
+Deployed with `SIM_SPEED=<set in Render env>`.
+
 Example for a **25-minute ETA** order:
 
 | Stage | Fraction of ETA | `SIM_SPEED=1` | `SIM_SPEED=4` |
@@ -258,8 +265,8 @@ Redesigned warm-grey UI (`#F3F1ED` page, `24px` rounded white panels, dark charc
   ![Live tracking](docs/screenshots/Twiggy_LiveTracking.png)
 - **Soft-filter alert strip** (`"gluten free options"` with one-click `Remove filter`)
   ![Soft-filter alert strip](docs/screenshots/Twiggy_allergen.png)
-- **Guardrail refusal (named reason)** (`"Chaat isn't available in Bengaluru; it's available in Chennai, Delhi, Hyderabad and Mumbai."`)
-  ![Guardrail refusal](docs/screenshots/Twiggy_GuardrailRefusal.png)
+- **Availability message names real cities** (`"Chaat isn't available in Bengaluru; it's available in Chennai, Delhi, Hyderabad and Mumbai."`)
+  ![Availability message names real cities](docs/screenshots/Twiggy_GuardrailRefusal.png)
 - **Not-found honesty (Spice House 7)** (`"I couldn't find spice house 7 in Bengaluru, and there's nothing similar available right now."`)
   ![Not-found honesty](docs/screenshots/Twiggy_NotFoundHonesty.png)
 - **Phone chat** (dish cards, allergen notes, bottom nav bar with centre mic button)

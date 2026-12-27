@@ -68,7 +68,12 @@ def score_intent_detailed(
     # 2. no_allergen
     if "no_allergen" in expect and expect["no_allergen"]:
         banned = expect["no_allergen"]
-        banned_list = [banned] if isinstance(banned, str) else list(banned)
+        if isinstance(banned, bool):
+            banned_list = list((intent.get("profile") or {}).get("allergens") or [])
+        elif isinstance(banned, str):
+            banned_list = [banned]
+        else:
+            banned_list = list(banned)
         bad_all = [
             d["id"]
             for d in touched_dishes

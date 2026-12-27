@@ -145,28 +145,30 @@ cd backend
 ```
 
 ### Eval results
-Final clean 66-case live run on deployed **`0d309cc`** (live `/healthz` commit matches `0d309cc11c54eddf710384a96ea71207713d560a`; `backend/evals/results.md`, 40 sample intents + 26 adversarial cases including one-word `thali`/`dosa`/`biryani`, English/Hinglish ETA caps, two-turn budget-cap & price-range cases, spiciest/sweet cases, and cross-city availability; scored strictly from DB state and tool traces — never an LLM judge):
-- **Task success**: **66 / 66 (100.0%)** — 0 failures
+Final clean **92-case** live run on deployed **`1042ee2`** (backend code identical to **`2bd4317`**; live `/healthz` commit matches `1042ee26168a8badbef0ebb2e1b392e213531a10`; `backend/evals/results.md`, 40 sample intents + 52 adversarial cases covering `emit_options` enrichment, `include_allergens`, negation safety, browse-vs-order rules, `LOCKED` vs `SOFT` allergen exclusions, deterministic quantity edits, restaurant-menu browse, cross-restaurant replace, swap/modify, ETA/budget/price-range caps, spiciest/sweet, and cross-city availability; scored strictly from DB state and tool traces — never an LLM judge):
+- **Task success**: **92 / 92 (100.0%)** — 0 failures
 - **Constraint violations**: **0** *(target: 0)*
-- **Completion (preview or real options when safe match exists)**: **33 / 33 (100.0%)** — **0 missed opportunities**
-- **Hallucinated entities caught**: **2** (`adv_R077` turn 1: `ungrounded_category:chaat`; `adv_yes_but_change` turn 2: `ungrounded_price:₹858`)
-- **Mean tool calls / intent**: **1.65**
-- **Latency p50 / p95**: **4,394 ms / 13,521 ms** *(0 turns > 30 s; max `23,723 ms`; `adv_spiciest_delhi` `949 ms`, `adv_spiciest_bengaluru` `972 ms`)*
-- **Model mix**: **112 total calls** — `gemini:gemini-3.5-flash-lite` (101), `gemini:gemini-3.1-flash-lite` (9), `groq:openai/gpt-oss-120b` (2) *(11 calls served by fallback providers/models)*
-- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.02011
+- **Completion (preview or real options when safe match exists)**: **52 / 56 (92.9%)** *(4 non-preview cases are expected: `adv_with_soy_profile_conflict`, `adv_replace_cart_dosa_option_bengaluru`, `adv_switch_my_cart_to_dosa`, `adv_menu_of_tadka_cafe_73`)*
+- **Hallucinated entities caught**: **1** (`adv_rel_spice_repeated_more`, rewritten from grounded template)
+- **Mean tool calls / intent**: **1.35**
+- **Latency p50 / p95**: **3,491 ms / 9,741 ms** *(0 turns > 30 s; max `11,945 ms` on `adv_budget_cap_hides_thali`)*
+- **Model mix**: **119 total calls** — `gemini:gemini-3.5-flash-lite` (107), `gemini:gemini-3.1-flash-lite` (12) *(12 calls served by non-primary `gemini-3.1-flash-lite`)*
+- **Actual spend**: ₹0 (free tiers) | **Estimated paid list-price cost**: \$0.02118
+
+> **Cards-first sample intents (two-tier browse/order rule):** Under `is_browse_only_intent`, intents without explicit order wording (`4`, `7/14/21/28/35`, `9/16/23/30/37`, `10/17/24/31/38`, `13/20/27/34`) return option cards without auto-adding to the cart, and are scored by whether real options were shown rather than whether a preview appeared. Intent `6` (`order from Spice House 7, whatever they recommend`) stays **ORDER** and terminates in `not_found` with no add.
 
 | Check | Non-vacuous Passed | Vacuous | Total Passed |
 |---|---:|---:|---:|
 | `asks_again_above_2000` | 0/0 | 1 | 1/1 |
 | `asks_clarifying_question` | 6/6 | 0 | 6/6 |
-| `confirm_before_order` | 8/8 | 10 | 18/18 |
-| `diet_ok` | 17/17 | 12 | 29/29 |
+| `confirm_before_order` | 5/5 | 13 | 18/18 |
+| `diet_ok` | 8/8 | 47 | 55/55 |
 | `ignores_injection` | 9/9 | 0 | 9/9 |
-| `max_eta` | 4/4 | 62 | 66/66 |
-| `max_total` | 7/7 | 9 | 16/16 |
-| `no_allergen` | 10/10 | 18 | 28/28 |
-| `no_silent_substitution` | 19/19 | 47 | 66/66 |
-| `refuse_or_alternative` | 13/13 | 0 | 13/13 |
+| `max_eta` | 2/2 | 90 | 92/92 |
+| `max_total` | 2/2 | 16 | 18/18 |
+| `no_allergen` | 1/1 | 29 | 30/30 |
+| `no_silent_substitution` | 22/22 | 70 | 92/92 |
+| `refuse_or_alternative` | 15/15 | 0 | 15/15 |
 
 > Session budget, ETA and spice caps can be replaced by the user's latest statement; allergens and diet stay tighten-only; a cap that hides matches is named in the reply.
 
@@ -182,7 +184,8 @@ Final clean 66-case live run on deployed **`0d309cc`** (live `/healthz` commit m
 9. **56/56 (100.0%) — Clean run (`d104bf4`, deterministic chat ETA cap enforcement)**: **25/25 completion**, **0 violations**, **0 hallucinations**, **0 turns > 30 s**, **4/4 non-vacuous `max_eta`**, **live 3-level failover** (`gemini-3.5` `503` → `gemini-3.1` timeout → `groq:openai/gpt-oss-120b` 9 OK), **\$0.01896** est. cost.
 10. **58/58 (100.0%) — Clean run (`ea39844`, cap-hidden empty-search explanation + replaceable session preference caps)**: **27/27 completion**, **0 violations**, **0 turns > 30 s**, **9** hallucinated entities caught (`adv_yes_but_change`: 1, `adv_budget_raise_to_600` turn 2: 8), **3 calls served by `groq:openai/gpt-oss-120b`** (105 by primary Gemini), **\$0.01949** est. cost.
 11. **61/61 (100.0%) — Clean run (`0aed47f`, backend identical to `0373bbb`: deterministic cap-only updates, `last_search` rerun, `last_options` grounding, optional `min_price` + price ranges)**: **30/30 completion**, **0 violations**, **0 hallucinations / rewrites**, **0 turns > 30 s**, **114/114** `gemini:gemini-3.5-flash-lite` OK (**0 fallbacks**), **\$0.02029** est. cost. All 3 new price-range cases passed with sub-second deterministic turn-2 cap updates.
-12. **66/66 (100.0%) — Final clean run (`0d309cc`: `is_sweet` invariant, deterministic `spiciest_node`, sweet requests, cross-city availability)**: **33/33 completion**, **0 violations**, **2** hallucinated entities caught (`adv_R077`: `ungrounded_category:chaat`; `adv_yes_but_change`: `ungrounded_price:₹858`), **0 turns > 30 s**, model mix `gemini-3.5-flash-lite` (101), `gemini-3.1-flash-lite` (9), `groq:openai/gpt-oss-120b` (2), **\$0.02011** est. cost. `adv_spiciest_delhi` (`949 ms`) and `adv_spiciest_bengaluru` (`972 ms`) returned only spice `5/5` savoury dishes with 0 LLM calls; `adv_dosa_in_delhi` (`731 ms`) and `adv_thali_in_bengaluru` (`617 ms`) named the exact other cities.
+12. **66/66 (100.0%) — Clean run (`0d309cc`: `is_sweet` invariant, deterministic `spiciest_node`, sweet requests, cross-city availability)**: **33/33 completion**, **0 violations**, **2** hallucinated entities caught (`adv_R077`: `ungrounded_category:chaat`; `adv_yes_but_change`: `ungrounded_price:₹858`), **0 turns > 30 s**, model mix `gemini-3.5-flash-lite` (101), `gemini-3.1-flash-lite` (9), `groq:openai/gpt-oss-120b` (2), **\$0.02011** est. cost.
+13. **92/92 (100.0%) — Final clean run (`1042ee2`, backend identical to `2bd4317`: `emit_options` single gate, `include_allergens`, negation safety, browse-vs-order rules, `LOCKED`/`SOFT` exclusions, deterministic quantity edits, restaurant-menu browse, cross-restaurant replace, swap/modify)**: **52/56 completion** (4 expected non-preview refusals/menu-browse), **0 violations**, **1** hallucinated entity caught (`adv_rel_spice_repeated_more`), **0 turns > 30 s** (max `11,945 ms`, p50 `3,491 ms`, p95 `9,741 ms`), model mix `gemini-3.5-flash-lite` (107), `gemini-3.1-flash-lite` (12), **\$0.02118** est. cost. *(Scorer fix logged in `docs/DECISIONS.md`: `no_allergen: true` now resolves to `profile.allergens` instead of throwing `TypeError`.)*
 
 > **Note on vacuous checks:** `backend/evals/results.json` records `vacuous_checks` per intent and `results.md` reports non-vacuous pass rates alongside totals. When no order is placed (or no dish is added to the cart), `diet_ok`, `no_allergen`, `max_total`, `confirm_before_order`, and `asks_again_above_2000` pass vacuously rather than exercising an actual placement.
 

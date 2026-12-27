@@ -1,5 +1,10 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ApiError, api, streamChat } from "../api";
+import {
+  capitalizeAllergen,
+  classifySessionAllergens,
+  displayAllergen,
+} from "../allergens";
 import type {
   CartData,
   ChatMsg,
@@ -1194,48 +1199,98 @@ export function ChatScreen({
           <div ref={endRef} />
         </div>
 
-        {/* Active session constraint chips above input */}
-        {hasConstraintChips && (
-          <div
-            aria-label="Active session constraints"
-            className="px-4 pt-2.5 pb-1 bg-surface border-t border-line flex flex-wrap items-center gap-1.5"
-          >
-            {sessionAllergens.map((a) => {
-              const label = a.replace("_", " ");
-              const isProfileLocked = profile.allergens.includes(a);
-              if (isProfileLocked) {
-                return (
-                  <span
-                    key={a}
-                    title="Locked by your profile"
-                    className="inline-flex items-center rounded-full bg-allergen-bg text-allergen px-2.5 py-0.5 text-[11px] font-semibold"
-                  >
-                    No {label}
-                  </span>
-                );
-              }
-              return (
-                <button
-                  key={a}
-                  type="button"
-                  disabled={streaming}
-                  aria-label={`Allow ${label}`}
-                  title={`Tap to allow ${label}`}
-                  onClick={() => void send(`allow ${label}`)}
-                  className="inline-flex items-center gap-1 rounded-full bg-allergen-bg text-allergen hover:opacity-80 px-2.5 py-0.5 text-[11px] font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-allergen disabled:opacity-50"
+        {/* Active session constraint chips + persistent allergen alert strip above input */}
+        {(() => {
+          const classified = classifySessionAllergens({
+            profileAllergens: profile.allergens,
+            sessionAllergens,
+          });
+          const hasAnyChip =
+            classified.profilePassive.length > 0 ||
+            priceChipLabel != null ||
+            sessionMaxEta != null;
+          const hasStrip = classified.soft.length > 0 || classified.locked.length > 0;
+          if (!hasAnyChip && !hasStrip && !hasConstraintChips) return null;
+          return (
+            <>
+              {hasStrip && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="px-4 py-2 bg-allergen-bg border-t border-allergen/25 text-ink text-xs flex flex-col gap-1.5"
                 >
-                  No {label} ×
-                </button>
-              );
-            })}
-            {priceChipLabel && <span className="stat-chip">{priceChipLabel}</span>}
-            {sessionMaxEta != null && (
-              <span className="stat-chip">
-                <ClockIcon /> Within {sessionMaxEta} min
-              </span>
-            )}
-          </div>
-        )}
+                  {classified.locked.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium">
+                        {classified.locked.map(capitalizeAllergen).join(", ")} is excluded because
+                        of an allergy you mentioned. Allergies can only be changed in Profile.
+                      </span>
+                      {onOpenProfile && (
+                        <button
+                          type="button"
+                          onClick={onOpenProfile}
+                          className="shrink-0 rounded-full border border-allergen/40 bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-allergen hover:bg-surface-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-allergen"
+                        >
+                          Open Profile
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {classified.soft.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium">
+                        {classified.hasSplit
+                          ? `${classified.soft.map(capitalizeAllergen).join(", ")} is filtered out for this chat (from what you said).`
+                          : `${classified.soft.map(capitalizeAllergen).join(", ")} is excluded for this chat.`}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {classified.soft.map((a) => {
+                          const label = displayAllergen(a);
+                          const btnText = classified.hasSplit
+                            ? "Remove filter"
+                            : `Allow ${label}`;
+                          return (
+                            <button
+                              key={a}
+                              type="button"
+                              disabled={streaming}
+                              onClick={() => void send(`allow ${label}`)}
+                              className="shrink-0 rounded-full border border-allergen/40 bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-allergen hover:bg-surface-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-allergen disabled:opacity-50"
+                            >
+                              {btnText}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              {hasAnyChip && (
+                <div
+                  aria-label="Active session constraints"
+                  className="px-4 pt-2.5 pb-1 bg-surface border-t border-line flex flex-wrap items-center gap-1.5"
+                >
+                  {classified.profilePassive.map((a) => (
+                    <span
+                      key={a}
+                      title="Locked by your profile"
+                      className="inline-flex items-center rounded-full bg-allergen-bg text-allergen px-2.5 py-0.5 text-[11px] font-semibold"
+                    >
+                      No {displayAllergen(a)}
+                    </span>
+                  ))}
+                  {priceChipLabel && <span className="stat-chip">{priceChipLabel}</span>}
+                  {sessionMaxEta != null && (
+                    <span className="stat-chip">
+                      <ClockIcon /> Within {sessionMaxEta} min
+                    </span>
+                  )}
+                </div>
+              )}
+            </>
+          );
+        })()}
 
         {/* Voice status bar (exact existing behaviour) */}
         {(listening || voiceNotice || pendingVoiceSend) && (
